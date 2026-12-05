@@ -2,14 +2,9 @@
 
 Organize threads and project shortcuts in a dedicated BB sidebar. Folders can contain subfolders, threads, and project shortcuts.
 
-```
-▾ WORK
-    Infrastructure
-      Builder
-        thread …
-    Atlas
-▸ PERSONAL  3 •
-```
+![Example BB sidebar with fictional Work and Personal folders, nested Engineering and Releases folders, and a pinned release checklist](screenshots/nested-folders.jpg)
+
+*Example workspace with fictional projects and threads.*
 
 Click a folder to fold or unfold its contents. A folded folder shows a dot when a thread anywhere beneath it needs you.
 
@@ -28,7 +23,9 @@ Requires BB 0.51 or later and BB Plugin SDK 0.6.216 or later.
 
 Select **Nested Folders** under **Settings → Appearance → Sidebar**, or use
 **Sidebar views** in the sidebar footer to switch between Nested Folders,
-Projects, and Sections. Projects and Sections use BB's bundled thread list.
+Recent Activity, Projects, and Sections. Recent Activity shows one list, newest
+activity first, with Active, Archived, and All filters. Projects and Sections
+use BB's bundled thread list.
 
 The Nested Folders list shows threads at their explicitly filed locations.
 Unfiled threads appear together below the folders. Project entries are

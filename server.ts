@@ -19,10 +19,12 @@ const folderSchema = z.object({
 export type Folder = z.infer<typeof folderSchema>;
 
 const nameSchema = z.string().trim().min(1).max(80);
+const viewSchema = z.enum(["folders", "recent", "projects", "sections"]);
+export type SidebarView = z.infer<typeof viewSchema>;
 
 export const rpcContract = defineRpcContract({
   view_set: {
-    input: z.object({ view: z.enum(["folders", "projects", "sections"]) }),
+    input: z.object({ view: viewSchema }),
     output: z.object({ ok: z.boolean() }),
   },
   folders_list: {
@@ -162,12 +164,12 @@ export default async function plugin(bb: BbPluginApi) {
     return result;
   }
 
-  async function setView(view: "folders" | "projects" | "sections") {
+  async function setView(view: SidebarView) {
     const key = "sidebar.threadListProvider";
     const { preferences } = await bb.sdk.system.uiPreferences.list();
     const current = preferences[key];
     if (!current) throw new Error("This BB version does not support switching sidebar views.");
-    if (view !== "folders") {
+    if (view === "projects" || view === "sections") {
       const value = view === "projects" ? "project" : "chronological";
       await bb.sdk.plugins.callRpc({
         pluginId: "thread-list",
@@ -176,7 +178,13 @@ export default async function plugin(bb: BbPluginApi) {
         outputSchema: z.object({ key: z.literal("organizationMode"), value: z.literal(value) }),
       });
     }
-    const value = view === "folders" ? "nested-sidebar-folders/folders" : "thread-list/thread-list";
+    const providers: Record<SidebarView, string> = {
+      folders: "nested-sidebar-folders/folders",
+      recent: "nested-sidebar-folders/recent",
+      projects: "thread-list/thread-list",
+      sections: "thread-list/thread-list",
+    };
+    const value = providers[view];
     if (current.value !== value) {
       await bb.sdk.system.uiPreferences.set({ key, value, expectedRevision: current.revision });
     }

@@ -12,9 +12,11 @@ and in **Pinned** at the top.
 ## Switch views from the sidebar
 
 Choose **Nested Folders** in Settings → Appearance → Sidebar. Use **Sidebar
-views** in the footer to switch between Nested Folders and BB’s native Projects
-and Sections views. Folder assignments sync through your BB server. Expanded
-folders are remembered on each client.
+views** in the footer to switch between Nested Folders, Recent Activity, and
+BB’s native Projects and Sections views. Recent Activity orders threads across
+projects by their latest activity and offers Active, Archived, and All filters.
+Folder assignments sync through your BB server. Expanded folders are remembered
+on each client.
 
 ## Requirements
 

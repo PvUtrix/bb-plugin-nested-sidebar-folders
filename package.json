@@ -25,7 +25,7 @@
   },
   "bb": {
     "name": "Nested Sidebar Folders",
-    "description": "File threads in nested folders and surface pins at every level. Switch to Projects or Sections from the sidebar footer.",
+    "description": "Organize threads in nested folders, see pins at every level, and switch to Projects, Sections, or Recent Activity.",
     "branding": {
       "icon": "Folder"
     },

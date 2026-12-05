@@ -21,7 +21,7 @@ import type {
   PluginSidebarThread,
   PluginThreadListProps,
 } from "@get-bb/plugin-sdk/app";
-import type { Folder, rpcContract } from "./server";
+import type { Folder, SidebarView, rpcContract } from "./server";
 import { Icon } from "@/components/ui/icon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { cn } from "@/lib/utils";
@@ -470,7 +470,7 @@ function report(error: unknown) {
 function ViewPicker({ dismiss }: ExperimentalSidebarFooterDisclosureProps) {
   const rpc = useRpc<typeof rpcContract>();
   const [busy, setBusy] = useState(false);
-  const select = (view: "folders" | "projects" | "sections") => {
+  const select = (view: SidebarView) => {
     setBusy(true);
     rpc.call("view_set", { view }).then(dismiss, report).finally(() => setBusy(false));
   };
@@ -478,6 +478,7 @@ function ViewPicker({ dismiss }: ExperimentalSidebarFooterDisclosureProps) {
   return (
     <div aria-label="Sidebar views" className="min-w-36 p-1">
       <MenuItem disabled={busy} onSelect={() => select("folders")}>Nested Folders</MenuItem>
+      <MenuItem disabled={busy} onSelect={() => select("recent")}>Recent Activity</MenuItem>
       <MenuItem disabled={busy} onSelect={() => select("projects")}>Projects</MenuItem>
       <MenuItem disabled={busy} onSelect={() => select("sections")}>Sections</MenuItem>
     </div>
@@ -504,8 +505,9 @@ function ThreadRow({
         aria-label={pinLabel}
         title={pinLabel}
         aria-pressed={thread.isPinned}
+        disabled={thread.isArchived}
         className={cn(
-          "shrink-0 rounded p-0.5 hover:bg-state-hover focus:opacity-100 pointer-coarse:opacity-100",
+          "shrink-0 rounded p-0.5 hover:bg-state-hover focus:opacity-100 pointer-coarse:opacity-100 disabled:invisible",
           thread.isPinned ? "text-primary" : "text-subtle-foreground opacity-0 group-hover:opacity-100",
         )}
         onClick={() => {
@@ -516,7 +518,7 @@ function ThreadRow({
       >
         <HugeiconsIcon icon={thread.isPinned ? PinIcon : PinOffIcon} size={13} aria-hidden="true" />
       </button>
-      <ThreadStatusGlyph indicator={thread.indicator} size="compact" />
+      <ThreadStatusGlyph indicator={thread.indicator} archived={thread.isArchived} size="compact" />
       <a
         href={thread.href}
         title={thread.displayTitle}
@@ -738,12 +740,68 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
   );
 }
 
+function lastActivity(thread: PluginSidebarThread): number {
+  return thread.parentThreadId === null
+    ? thread.latestAttentionAt
+    : Math.max(thread.latestAttentionAt, thread.experimental_statusChangedAt);
+}
+
+function RecentActivity({ activeThreadId, onNavigate }: PluginThreadListProps) {
+  const [filter, setFilter] = useState<"active" | "archived" | "all">("active");
+  const { threads, status, experimental_archived: archive } = experimental_useSidebarThreads({
+    experimental_lifecycles: filter === "all" ? ["active", "archived"] : [filter],
+  });
+  const ordered = threads
+    .filter((thread) => !thread.isHidden && (filter === "all" || thread.isArchived === (filter === "archived")))
+    .sort((a, b) => lastActivity(b) - lastActivity(a) || b.createdAt - a.createdAt);
+
+  return (
+    <section aria-label="Recent Activity" className="min-w-0 px-2 pb-3">
+      <div className="flex items-center justify-between gap-2 px-1 pb-1">
+        <h2 className="text-xs font-semibold">Recent Activity</h2>
+        <select aria-label="Filter threads" value={filter}
+          onChange={(event) => {
+            const value = event.target.value;
+            if (value === "active" || value === "archived" || value === "all") setFilter(value);
+          }}
+          className="rounded border border-border bg-background px-1 py-0.5 text-xs">
+          <option value="active">Active</option>
+          <option value="archived">Archived</option>
+          <option value="all">All</option>
+        </select>
+      </div>
+      {ordered.map((thread) => (
+        <ThreadRow key={thread.id} thread={thread} location="Recent Activity"
+          active={thread.id === activeThreadId} shortcut onNavigate={onNavigate} />
+      ))}
+      {(status === "error" || archive?.status === "error") && (
+        <p role="status" className="px-1 text-xs">Could not load threads.</p>
+      )}
+      {status === "ready" && ordered.length === 0 && !archive?.hasNextPage && (
+        <p className="px-1 py-1 text-xs text-subtle-foreground">No threads to show.</p>
+      )}
+      {archive?.hasNextPage && (
+        <button type="button" className="rounded px-1 py-1 text-xs hover:bg-state-hover"
+          disabled={archive.isFetchingNextPage} onClick={() => archive.fetchNextPage().catch(report)}>
+          {archive.isFetchingNextPage ? "Loading…" : "Show more archived"}
+        </button>
+      )}
+    </section>
+  );
+}
+
 export default definePluginApp((app) => {
   app.slots.experimental_threadList({
     id: "folders",
     title: "Nested Folders",
     description: "File threads in a custom folder tree.",
     component: SidebarFolders,
+  });
+  app.slots.experimental_threadList({
+    id: "recent",
+    title: "Recent Activity",
+    description: "See the latest thread activity across projects.",
+    component: RecentActivity,
   });
   app.experimental_sidebarFooter.register({
     kind: "disclosure",
