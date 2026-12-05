@@ -13,18 +13,24 @@ const folderSchema = z.object({
   name: z.string(),
   /** Member project ids. A project is in at most one folder. */
   projectIds: z.array(z.string()),
+  parentId: z.string().nullable().default(null),
+  threadIds: z.array(z.string()).default([]),
 });
 export type Folder = z.infer<typeof folderSchema>;
 
 const nameSchema = z.string().trim().min(1).max(80);
 
 export const rpcContract = defineRpcContract({
+  view_set: {
+    input: z.object({ view: z.enum(["folders", "projects", "sections"]) }),
+    output: z.object({ ok: z.boolean() }),
+  },
   folders_list: {
     input: z.null(),
     output: z.object({ folders: z.array(folderSchema) }),
   },
   folder_create: {
-    input: z.object({ name: nameSchema }),
+    input: z.object({ name: nameSchema, parentId: z.string().nullable().optional() }),
     output: folderSchema,
   },
   folder_rename: {
@@ -37,6 +43,14 @@ export const rpcContract = defineRpcContract({
   },
   folder_move: {
     input: z.object({ id: z.string(), direction: z.enum(["up", "down"]) }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  folder_reparent: {
+    input: z.object({ id: z.string(), parentId: z.string().nullable() }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  thread_assign: {
+    input: z.object({ threadId: z.string(), folderId: z.string().nullable() }),
     output: z.object({ ok: z.boolean() }),
   },
   project_assign: {
@@ -59,9 +73,13 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish(FOLDERS_CHANGED, {});
   }
 
-  async function create(name: string): Promise<Folder> {
-    const folder: Folder = { id: randomUUID().slice(0, 8), name, projectIds: [] };
-    await write([...(await read()), folder]);
+  async function create(name: string, parentId: string | null = null): Promise<Folder> {
+    const folders = await read();
+    if (parentId !== null && !folders.some((folder) => folder.id === parentId)) {
+      throw new Error("Parent folder no longer exists.");
+    }
+    const folder: Folder = { id: randomUUID().slice(0, 8), name, projectIds: [], parentId, threadIds: [] };
+    await write([...folders, folder]);
     return folder;
   }
   async function rename(id: string, name: string): Promise<boolean> {
@@ -76,16 +94,24 @@ export default async function plugin(bb: BbPluginApi) {
     const folders = await read();
     const remaining = folders.filter((folder) => folder.id !== id);
     if (remaining.length === folders.length) return false;
+    const parentId = folders.find((folder) => folder.id === id)?.parentId ?? null;
+    for (const folder of remaining) {
+      if (folder.parentId === id) folder.parentId = parentId;
+    }
     await write(remaining);
     return true;
   }
   async function move(id: string, direction: "up" | "down"): Promise<boolean> {
     const folders = await read();
     const from = folders.findIndex((folder) => folder.id === id);
-    const to = direction === "up" ? from - 1 : from + 1;
-    if (from === -1 || to < 0 || to >= folders.length) return false;
-    const [folder] = folders.splice(from, 1);
-    folders.splice(to, 0, folder!);
+    const folder = folders[from];
+    if (folder === undefined) return false;
+    const siblings = folders.filter((candidate) => candidate.parentId === folder.parentId);
+    const neighbor = siblings[siblings.indexOf(folder) + (direction === "up" ? -1 : 1)];
+    if (neighbor === undefined) return false;
+    const to = folders.indexOf(neighbor);
+    folders[from] = neighbor;
+    folders[to] = folder;
     await write(folders);
     return true;
   }
@@ -103,44 +129,105 @@ export default async function plugin(bb: BbPluginApi) {
     return true;
   }
 
+  async function reparent(id: string, parentId: string | null): Promise<boolean> {
+    const folders = await read();
+    const byId = new Map(folders.map((folder) => [folder.id, folder]));
+    const folder = byId.get(id);
+    if (!folder || (parentId !== null && !byId.has(parentId))) return false;
+    const visited = new Set([id]);
+    for (let parent = parentId; parent !== null; parent = byId.get(parent)?.parentId ?? null) {
+      if (visited.has(parent)) return false;
+      visited.add(parent);
+    }
+    folder.parentId = parentId;
+    await write(folders);
+    return true;
+  }
+
+  async function assignThread(threadId: string, folderId: string | null): Promise<boolean> {
+    const folders = await read();
+    if (folderId !== null && !folders.some((folder) => folder.id === folderId)) return false;
+    for (const folder of folders) {
+      folder.threadIds = folder.threadIds.filter((id) => id !== threadId);
+      if (folder.id === folderId) folder.threadIds.push(threadId);
+    }
+    await write(folders);
+    return true;
+  }
+
+  let pending: Promise<unknown> = Promise.resolve();
+  function mutate<T>(operation: () => Promise<T>): Promise<T> {
+    const result = pending.then(operation);
+    pending = result.catch(() => undefined);
+    return result;
+  }
+
+  async function setView(view: "folders" | "projects" | "sections") {
+    const key = "sidebar.threadListProvider";
+    const { preferences } = await bb.sdk.system.uiPreferences.list();
+    const current = preferences[key];
+    if (!current) throw new Error("This BB version does not support switching sidebar views.");
+    if (view !== "folders") {
+      const value = view === "projects" ? "project" : "chronological";
+      await bb.sdk.plugins.callRpc({
+        pluginId: "thread-list",
+        method: "setPreference",
+        input: { key: "organizationMode", value },
+        outputSchema: z.object({ key: z.literal("organizationMode"), value: z.literal(value) }),
+      });
+    }
+    const value = view === "folders" ? "nested-sidebar-folders/folders" : "thread-list/thread-list";
+    if (current.value !== value) {
+      await bb.sdk.system.uiPreferences.set({ key, value, expectedRevision: current.revision });
+    }
+    return { ok: true };
+  }
+
   bb.rpc.register(rpcContract, {
+    view_set: ({ view }) => mutate(() => setView(view)),
     folders_list: async () => ({ folders: await read() }),
-    folder_create: ({ name }) => create(name),
-    folder_rename: async ({ id, name }) => ({ ok: await rename(id, name) }),
-    folder_delete: async ({ id }) => ({ ok: await remove(id) }),
-    folder_move: async ({ id, direction }) => ({ ok: await move(id, direction) }),
+    folder_create: ({ name, parentId }) => mutate(() => create(name, parentId)),
+    folder_reparent: async ({ id, parentId }) => ({ ok: await mutate(() => reparent(id, parentId)) }),
+    thread_assign: async ({ threadId, folderId }) => ({ ok: await mutate(() => assignThread(threadId, folderId)) }),
+    folder_rename: async ({ id, name }) => ({ ok: await mutate(() => rename(id, name)) }),
+    folder_delete: async ({ id }) => ({ ok: await mutate(() => remove(id)) }),
+    folder_move: async ({ id, direction }) => ({ ok: await mutate(() => move(id, direction)) }),
     project_assign: async ({ projectId, folderId }) => ({
-      ok: await assign(projectId, folderId),
+      ok: await mutate(() => assign(projectId, folderId)),
     }),
   });
 
   const usage = [
     "Usage:",
-    "  bb sidebar-folders list [--json]",
-    "  bb sidebar-folders create <name>",
-    "  bb sidebar-folders rename <folder-id> <name>",
-    "  bb sidebar-folders delete <folder-id>",
-    "  bb sidebar-folders move <folder-id> up|down",
-    "  bb sidebar-folders assign <project-id> <folder-id|none>",
+    "  bb nested-sidebar-folders list [--json]",
+    "  bb nested-sidebar-folders create <name> [--parent <folder-id>]",
+    "  bb nested-sidebar-folders reparent <folder-id> <parent-id|none>",
+    "  bb nested-sidebar-folders assign-thread <thread-id> <folder-id|none>",
+    "  bb nested-sidebar-folders rename <folder-id> <name>",
+    "  bb nested-sidebar-folders delete <folder-id>",
+    "  bb nested-sidebar-folders move <folder-id> up|down",
+    "  bb nested-sidebar-folders assign <project-id> <folder-id|none>",
   ].join("\n");
 
   bb.cli.register({
-    name: "sidebar-folders",
+    name: "nested-sidebar-folders",
     summary: "Group sidebar projects into collapsible folders",
     commands: [
-      { name: "list", summary: "List folders and their projects", usage: "bb sidebar-folders list [--json]" },
-      { name: "create", summary: "Create a folder", usage: "bb sidebar-folders create <name>" },
-      { name: "rename", summary: "Rename a folder", usage: "bb sidebar-folders rename <folder-id> <name>" },
+      { name: "list", summary: "List folders and their projects", usage: "bb nested-sidebar-folders list [--json]" },
+      { name: "create", summary: "Create a folder", usage: "bb nested-sidebar-folders create <name>" },
+      { name: "reparent", summary: "Move a folder under another folder", usage: "bb nested-sidebar-folders reparent <folder-id> <parent-id|none>" },
+      { name: "assign-thread", summary: "File a thread reference", usage: "bb nested-sidebar-folders assign-thread <thread-id> <folder-id|none>" },
+      { name: "rename", summary: "Rename a folder", usage: "bb nested-sidebar-folders rename <folder-id> <name>" },
       {
         name: "delete",
         summary: "Delete a folder (its projects become unfiled)",
-        usage: "bb sidebar-folders delete <folder-id>",
+        usage: "bb nested-sidebar-folders delete <folder-id>",
       },
-      { name: "move", summary: "Move a folder up or down", usage: "bb sidebar-folders move <folder-id> up|down" },
+      { name: "move", summary: "Move a folder up or down", usage: "bb nested-sidebar-folders move <folder-id> up|down" },
       {
         name: "assign",
         summary: "Put a project in a folder, or none to unfile it",
-        usage: "bb sidebar-folders assign <project-id> <folder-id|none>",
+        usage: "bb nested-sidebar-folders assign <project-id> <folder-id|none>",
       },
     ],
     async run(argv) {
@@ -149,7 +236,7 @@ export default async function plugin(bb: BbPluginApi) {
       const ok = (stdout: string) => ({ exitCode: 0, stdout });
       const fail = (stderr: string) => ({ exitCode: 1, stderr });
       const unknownFolder = (id: string) =>
-        fail(`No folder with id ${id}. Run "bb sidebar-folders list" to see ids.`);
+        fail(`No folder with id ${id}. Run "bb nested-sidebar-folders list" to see ids.`);
 
       switch (command) {
         case undefined:
@@ -181,10 +268,27 @@ export default async function plugin(bb: BbPluginApi) {
           return ok(blocks.join("\n\n"));
         }
         case "create": {
-          const name = nameSchema.safeParse(args.join(" "));
+          const parentIndex = args.indexOf("--parent");
+          const parentId = parentIndex === -1 ? null : args[parentIndex + 1];
+          if (parentId === undefined || (parentIndex !== -1 && parentIndex !== args.length - 2)) break;
+          const name = nameSchema.safeParse((parentIndex === -1 ? args : args.slice(0, parentIndex)).join(" "));
           if (!name.success) break;
-          const folder = await create(name.data);
-          return ok(json ? JSON.stringify(folder) : `Created ${folder.name} (${folder.id})`);
+          try {
+            const folder = await mutate(() => create(name.data, parentId));
+            return ok(json ? JSON.stringify(folder) : `Created ${folder.name} (${folder.id})`);
+          } catch (error) {
+            return fail(error instanceof Error ? error.message : String(error));
+          }
+        }
+        case "reparent":
+        case "assign-thread": {
+          const [id, target] = args;
+          if (id === undefined || target === undefined || args.length !== 2) break;
+          const folderId = target === "none" ? null : target;
+          const changed = await mutate(() =>
+            command === "reparent" ? reparent(id, folderId) : assignThread(id, folderId),
+          );
+          return changed ? ok(`Moved ${id}`) : fail("Invalid folder or target.");
         }
         case "rename": {
           const [id, ...rest] = args;
@@ -195,12 +299,12 @@ export default async function plugin(bb: BbPluginApi) {
         case "delete": {
           const [id] = args;
           if (id === undefined || args.length !== 1) break;
-          return (await remove(id)) ? ok(`Deleted ${id}`) : unknownFolder(id);
+          return (await mutate(() => remove(id))) ? ok(`Deleted ${id}`) : unknownFolder(id);
         }
         case "move": {
           const [id, direction] = args;
           if (id === undefined || (direction !== "up" && direction !== "down")) break;
-          return (await move(id, direction))
+          return (await mutate(() => move(id, direction)))
             ? ok(`Moved ${id} ${direction}`)
             : fail(`Cannot move ${id} ${direction}.`);
         }
@@ -208,7 +312,7 @@ export default async function plugin(bb: BbPluginApi) {
           const [projectId, folderId] = args;
           if (projectId === undefined || folderId === undefined || args.length !== 2) break;
           const target = folderId === "none" ? null : folderId;
-          return (await assign(projectId, target))
+          return (await mutate(() => assign(projectId, target)))
             ? ok(target === null ? `Unfiled ${projectId}` : `Moved ${projectId} to ${target}`)
             : unknownFolder(folderId);
         }

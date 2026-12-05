@@ -1,45 +1,44 @@
-# Simple Sidebar Folders
+# Nested Sidebar Folders
 
-Adds one level above projects in the BB sidebar:
+Organize threads and project shortcuts in a dedicated BB sidebar. Folders can contain subfolders, threads, and project shortcuts.
 
 ```
 ▾ WORK
-    academy
-      thread …
-    dealtracker2
+    Infrastructure
+      Builder
+        thread …
+    Atlas
 ▸ PERSONAL  3 •
 ```
 
-Click a folder to fold or unfold all of its projects. When a folder is folded,
-it shows the number of projects in it, plus a dot if one of their threads
-needs you.
+Click a folder to fold or unfold its contents. A folded folder shows a dot when a thread anywhere beneath it needs you.
 
-BB's own project and thread rows do not change. The plugin does not replace
-the thread list. It adds folder headers into BB's list and sorts the projects
-under them. A thread-list plugin that renders BB's list, for example BB
-Office, continues to work.
+## Install
+
+Search for **Nested Sidebar Folders** in the BB Community marketplace after
+the release is listed. You can also install the tagged release from GitHub.
+
+```sh
+bb plugin install git:https://github.com/PvUtrix/bb-plugin-nested-sidebar-folders.git@v0.2.0
+```
+
+Requires BB 0.51 or later and BB Plugin SDK 0.6.216 or later.
 
 ## Use
 
-- **Drag a project onto a folder to file it**, using BB's own drag: grab the
-  project by its name, the same way you reorder projects. A line marks the
-  band it will land in. Drop it on a folder header or among that folder's
-  projects, or above the first folder to unfile it. Escape cancels. On a
-  touch screen, press and hold the project name first, as BB requires for
-  its own drag. A quick swipe scrolls and files nothing.
-- Opening a thread whose project is in a folded folder opens that folder.
-- **New folder** sits at the end of the list. Click it, type a name, press
-  Enter. Escape adds nothing.
-- Hover over a folder and click **⋯** to rename, move, or delete it.
-- Projects that are in no folder stay on top, in BB's order.
+Select **Nested Folders** under **Settings → Appearance → Sidebar**, or use
+**Sidebar views** in the sidebar footer to switch between Nested Folders,
+Projects, and Sections. Projects and Sections use BB's bundled thread list.
 
-Agents use the `bb sidebar-folders` command:
+The Nested Folders list shows threads at their explicitly filed locations.
+Unfiled threads appear together below the folders. Project entries are
+shortcuts for starting threads in those projects.
 
-```sh
-bb sidebar-folders list
-bb sidebar-folders create Work
-bb sidebar-folders assign <project-id> <folder-id>
-```
+- A folder’s **⋯** menu has **Collapse all** and **Expand all** for that folder and its subfolders.
+- Use **New folder** at the end of the list, or **New subfolder** in a folder's menu.
+- Use **File thread** or **File project** in a folder's menu to put something inside.
+  You can also drag an existing project shortcut onto another folder heading.
+- The folder menu also lets you rename, move, or delete it.
 
 ## Storage
 
@@ -48,24 +47,42 @@ bb sidebar-folders assign <project-id> <folder-id>
 - Which folders are folded: `localStorage`, per client. A work laptop can fold
   Personal while a home machine folds Work.
 
-## Limits
-
-- The plugin finds BB's project blocks by the `data-sidebar-project-id`
-  attribute. If a BB update changes this markup, the folders do not show and
-  BB's plain list shows instead.
-- Only BB's "by project" sidebar layout is supported.
-- Inside a folder, the projects keep BB's own order. The drag is BB's own, so
-  it reorders projects as well as filing them.
-- Keyboard next/previous thread follows BB's own order, not the order in
-  folders.
-- Filing is pointer-only. There is no keyboard equivalent; use
-  `bb sidebar-folders assign` instead.
-
 ## Develop
 
 ```sh
-npm install --include=dev
-bb plugin build
+npm ci
+npm run check
+npm test
+npm run build
 bb plugin install .
-bb plugin reload simple-sidebar-folders
+bb plugin reload nested-sidebar-folders
 ```
+
+## Nested folders and thread links
+
+Use a folder's menu to create a subfolder, move the folder, or file an
+existing thread. Projects can be dragged onto any visible folder heading.
+A folder can contain subfolders, BB projects, and individual thread links.
+A thread link opens the original thread in its project. Removing the link
+leaves the thread in BB.
+
+```sh
+bb nested-sidebar-folders create "Infrastructure" --parent <folder-id>
+bb nested-sidebar-folders reparent <folder-id> <parent-id|none>
+bb nested-sidebar-folders assign-thread <thread-id> <folder-id|none>
+```
+
+Reordering applies within each folder's siblings. Deleting a folder promotes
+its immediate subfolders and releases its project and thread assignments.
+Existing flat folder records are read as top-level folders.
+
+### Pinning threads
+
+Use the pin button beside a thread link. BB keeps one pin per thread. It appears
+first in the thread's folder and in each ancestor folder, as well as in BB's
+global Pinned group. Pins without a direct folder link appear in Pinned. Unpinning from any copy
+removes the pin at every level.
+
+## License
+
+MIT. Based on [Simple Sidebar Folders](https://github.com/chug2k/bb-plugin-simple-sidebar-folders) by Charles Lee.

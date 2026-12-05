@@ -1,50 +1,35 @@
-// bb-plugin-simple-sidebar-folders — group sidebar projects into folders.
-//
-// This does NOT replace bb's thread list. bb's own list keeps rendering every
-// project and thread row exactly as shipped; this overlay only adds one level
-// above it. It finds the element that holds bb's project blocks, inserts a
-// header element per folder, and uses CSS `order` to sort each project under
-// its folder header. Projects in a folded folder get `display: none`.
-//
-// Because nothing is replaced, any thread-list provider that renders bb's
-// original list (bb-office, for one) keeps working alongside it.
-//
-// The cost of that choice: it relies on two attributes on bb's sidebar DOM,
-// `data-sidebar-sticky-project-item` and `data-sidebar-project-id`. If a bb
-// update renames them, the folders silently stop appearing and bb's plain list
-// shows through — it never breaks the sidebar.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { PinIcon, PinOffIcon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
 import {
   definePluginApp,
   experimental_useSidebarThreads,
+  experimental_ThreadActionsMenu as ThreadActionsMenu,
+  experimental_ThreadStatusGlyph as ThreadStatusGlyph,
+  experimental_showErrorToast,
   useBbContext,
+  useBbNavigate,
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
+  useSdk,
+} from "@get-bb/plugin-sdk/app";
+import type {
+  ExperimentalSidebarFooterDisclosureProps,
+  PluginSidebarThread,
+  PluginThreadListProps,
 } from "@get-bb/plugin-sdk/app";
 import type { Folder, rpcContract } from "./server";
 import { Icon } from "@/components/ui/icon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { cn } from "@/lib/utils";
+import { folderPins, sortedPins } from "@/lib/folder-pins";
 
-declare const __BB_PLUGIN_ID__: string | undefined;
-
-const PROJECT_SELECTOR = "[data-sidebar-sticky-project-item][data-sidebar-project-id]";
 const COLLAPSED_KEY = "bb-plugin-simple-sidebar-folders:collapsed";
-/** Marks every element this plugin inserted or restyled, for cleanup. */
-const MANAGED_ATTR = "data-simple-sidebar-folders";
-/** bb's project blocks use `space-y-4`; keep the same rhythm. */
-const PROJECT_GAP = "1rem";
-/** Pulls a folder's first project up under its header. */
-const HEADER_PULL = "-0.5rem";
-const ORDER_STRIDE = 10_000;
-/** Room between a folder's divider and its header text. */
-const SECTION_PAD = "0.625rem";
-/** The divider above a folder: a hairline that fades out at both ends. */
-const SECTION_RULE =
-  "linear-gradient(to right, transparent, var(--border) 12%, var(--border) 88%, transparent)";
+const PINNED_GROUP = "view:pinned";
+const UNFILED_GROUP = "view:unfiled";
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 
@@ -81,6 +66,7 @@ function useCollapsed(): {
   collapsed: ReadonlySet<string>;
   toggle: (id: string) => void;
   expand: (id: string) => void;
+  setFolded: (ids: readonly string[], folded: boolean) => void;
 } {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => {
     try {
@@ -108,272 +94,50 @@ function useCollapsed(): {
     [update],
   );
   const expand = useCallback((id: string) => update((next) => void next.delete(id)), [update]);
-  return { collapsed, toggle, expand };
+  const setFolded = useCallback(
+    (ids: readonly string[], folded: boolean) => update((next) => {
+      for (const id of ids) {
+        if (folded) next.add(id);
+        else next.delete(id);
+      }
+    }),
+    [update],
+  );
+  return { collapsed, toggle, expand, setFolded };
 }
 
-/**
- * Open the folder that holds the project being viewed, so the current thread
- * is never hidden inside a folded folder.
- *
- * It acts only when the viewed project changes. Folding the folder you are
- * already in therefore sticks; it reopens the next time you navigate into it.
- */
-function useRevealActiveProject(
-  folders: readonly Folder[],
-  collapsed: ReadonlySet<string>,
-  expand: (id: string) => void,
-): void {
-  const { projectId } = useBbContext();
+function folderTree(folders: readonly Folder[], collapsed: ReadonlySet<string>) {
+  const byParent = new Map<string | null, Folder[]>();
+  for (const folder of folders) {
+    const siblings = byParent.get(folder.parentId) ?? [];
+    siblings.push(folder);
+    byParent.set(folder.parentId, siblings);
+  }
+  const result: { folder: Folder; depth: number; visible: boolean }[] = [];
+  function visit(parentId: string | null, depth: number, visible: boolean) {
+    for (const folder of byParent.get(parentId) ?? []) {
+      result.push({ folder, depth, visible });
+      visit(folder.id, depth + 1, visible && !collapsed.has(folder.id));
+    }
+  }
+  visit(null, 0, true);
+  return result;
+}
+
+function useRevealActiveProject(folders: readonly Folder[], expand: (id: string) => void) {
+  const { projectId, threadId } = useBbContext();
   const revealed = useRef<string | null>(null);
   useEffect(() => {
-    if (projectId === null || projectId === revealed.current) return;
-    const folder = folders.find((candidate) => candidate.projectIds.includes(projectId));
-    // Wait for folders to load before deciding this project has been handled.
-    if (folders.length === 0) return;
-    revealed.current = projectId;
-    if (folder !== undefined && collapsed.has(folder.id)) expand(folder.id);
-  }, [projectId, folders, collapsed, expand]);
-}
-
-// ---------------------------------------------------------------------------
-// DOM layout
-
-interface ProjectBlock {
-  projectId: string;
-  /** The container's child that holds this project; what gets sorted. */
-  element: HTMLElement;
-}
-
-/**
- * bb's project list: the nearest element holding every project, plus, for
- * each project, the child of that element it lives in.
- *
- * The depth is found, not assumed. bb has wrapped each project in an extra
- * element before (`data-sidebar-visibility-group`), and a fixed "parent of
- * the project item" silently stopped matching when it did.
- */
-function findProjectList(): { container: HTMLElement; blocks: ProjectBlock[] } | null {
-  const items = Array.from(document.querySelectorAll<HTMLElement>(PROJECT_SELECTOR));
-  if (items.length === 0) return null;
-  let container = items[0]!.parentElement;
-  while (container !== null && !items.every((item) => container!.contains(item))) {
-    container = container.parentElement;
-  }
-  if (container === null) return null;
-  const blocks: ProjectBlock[] = [];
-  for (const item of items) {
-    let element: HTMLElement = item;
-    while (element.parentElement !== null && element.parentElement !== container) {
-      element = element.parentElement;
+    const key = threadId ?? projectId;
+    if (key === null || key === revealed.current || folders.length === 0) return;
+    revealed.current = key;
+    const owner = folders.find((folder) => threadId !== null && folder.threadIds.includes(threadId))
+      ?? folders.find((folder) => projectId !== null && folder.projectIds.includes(projectId));
+    for (let folder = owner; folder; folder = folders.find((candidate) => candidate.id === folder?.parentId)) {
+      expand(folder.id);
     }
-    // Only one flat list is understood (bb's default "by project" layout):
-    // each child of the container holds exactly one project.
-    if (element.querySelectorAll(PROJECT_SELECTOR).length !== 1) return null;
-    blocks.push({ projectId: item.getAttribute("data-sidebar-project-id") ?? "", element });
-  }
-  return { container, blocks };
+  }, [projectId, threadId, folders, expand]);
 }
-
-/** The element holding bb's project blocks, or null if bb's list is absent. */
-function findContainer(): HTMLElement | null {
-  return findProjectList()?.container ?? null;
-}
-
-function setStyle(element: HTMLElement, property: string, value: string | null): void {
-  if (value === null) {
-    if (element.style.getPropertyValue(property) !== "") element.style.removeProperty(property);
-  } else if (element.style.getPropertyValue(property) !== value) {
-    element.style.setProperty(property, value);
-  }
-}
-
-interface LayoutInput {
-  folders: readonly Folder[];
-  collapsed: ReadonlySet<string>;
-  headers: ReadonlyMap<string, HTMLElement>;
-  footer: HTMLElement;
-}
-
-/**
- * Put folder headers into bb's container and sort projects under them.
- * Idempotent and write-avoiding: it runs on every sidebar mutation.
- */
-function applyLayout(
-  container: HTMLElement,
-  blocks: readonly ProjectBlock[],
-  input: LayoutInput,
-): void {
-  container.setAttribute(MANAGED_ATTR, "container");
-  setStyle(container, "display", "flex");
-  setStyle(container, "flex-direction", "column");
-  setStyle(container, "gap", PROJECT_GAP);
-
-  const folderIndex = new Map<string, number>();
-  input.folders.forEach((folder, index) => {
-    for (const projectId of folder.projectIds) folderIndex.set(projectId, index);
-  });
-
-  blocks.forEach(({ projectId, element: item }, domIndex) => {
-    const index = folderIndex.get(projectId);
-    const folder = index === undefined ? undefined : input.folders[index];
-    // Unfiled projects stay on top in bb's order; folders follow.
-    const base = index === undefined ? 0 : (index + 1) * ORDER_STRIDE;
-    item.setAttribute(MANAGED_ATTR, "project");
-    setStyle(item, "order", String(base + 1 + domIndex));
-    setStyle(item, "margin-block", "0");
-    setStyle(item, "display", folder && input.collapsed.has(folder.id) ? "none" : null);
-  });
-
-  // A hairline above each folder marks where a section starts — except above
-  // whatever sits first in the list, where bb's own divider already is.
-  const hasUnfiled = blocks.some(({ projectId }) => !folderIndex.has(projectId));
-  input.folders.forEach((folder, index) => {
-    const header = input.headers.get(folder.id);
-    if (header === undefined) return;
-    if (header.parentElement !== container) container.append(header);
-    setStyle(header, "order", String((index + 1) * ORDER_STRIDE));
-    const divided = index > 0 || hasUnfiled;
-    // Drawn as a background, not a border, so it can fade out at both ends.
-    setStyle(header, "background-image", divided ? SECTION_RULE : null);
-    setStyle(header, "background-size", divided ? "100% 1px" : null);
-    setStyle(header, "background-repeat", divided ? "no-repeat" : null);
-    setStyle(header, "background-position", divided ? "top" : null);
-    setStyle(header, "padding-top", divided ? SECTION_PAD : null);
-    const open = !input.collapsed.has(folder.id) && folder.projectIds.length > 0;
-    setStyle(header, "margin-bottom", open ? HEADER_PULL : null);
-  });
-
-  if (input.footer.parentElement !== container) container.append(input.footer);
-  setStyle(input.footer, "order", String((input.folders.length + 1) * ORDER_STRIDE));
-}
-
-/** Undo everything applyLayout did, leaving bb's list as shipped. */
-function clearLayout(): void {
-  document.querySelectorAll<HTMLElement>(`[${MANAGED_ATTR}]`).forEach((element) => {
-    const role = element.getAttribute(MANAGED_ATTR);
-    if (role !== "container" && role !== "project") {
-      element.remove();
-      return;
-    }
-    for (const property of ["display", "flex-direction", "gap", "order", "margin-block", "margin-bottom"]) {
-      element.style.removeProperty(property);
-    }
-    element.removeAttribute(MANAGED_ATTR);
-  });
-}
-
-function createHost(role: "header" | "footer"): HTMLElement {
-  const host = document.createElement("div");
-  host.setAttribute(MANAGED_ATTR, role);
-  // Plugin CSS is scoped to plugin roots; these hosts sit inside bb's tree.
-  host.setAttribute("data-bb-plugin-root", "");
-  if (typeof __BB_PLUGIN_ID__ === "string") host.setAttribute("data-bb-plugin", __BB_PLUGIN_ID__);
-  return host;
-}
-
-// ---------------------------------------------------------------------------
-// Drag to file a project
-
-/**
- * The drop target under a point: a folder id, or null for the unfiled band
- * above the first folder.
- *
- * The sidebar is already partitioned top to bottom — unfiled projects, then
- * each folder's header followed by its projects — so a drop belongs to the
- * band it lands in. Dropping on a folder's header and dropping among its
- * projects therefore mean the same thing, which is what dragging something
- * "into" a folder looks like.
- */
-function targetAt(y: number, headers: ReadonlyMap<string, HTMLElement>, folders: readonly Folder[]): string | null {
-  let target: string | null = null;
-  for (const folder of folders) {
-    const header = headers.get(folder.id);
-    if (header === undefined) continue;
-    if (y >= header.getBoundingClientRect().top) target = folder.id;
-  }
-  return target;
-}
-
-/**
- * Follow bb's own project drag and report where it would land.
- *
- * Filing rides on the gesture bb already has — grab a project by its name and
- * drop it in a folder's band — rather than adding a second drag of this
- * plugin's own. This only watches: it listens on the document in the capture
- * phase and never calls preventDefault, so bb draws the drag and keeps its
- * reorder, its click-to-collapse, and its keyboard handling.
- *
- * Returns the live drop target, or `undefined` when no drag is in flight.
- */
-function useSortableDragTarget(
-  headers: ReadonlyMap<string, HTMLElement>,
-  folders: readonly Folder[],
-  onDrop: (projectId: string, folderId: string | null) => void,
-): string | null | undefined {
-  const [target, setTarget] = useState<string | null | undefined>(undefined);
-  const latest = useRef({ headers, folders, onDrop });
-  latest.current = { headers, folders, onDrop };
-
-  useEffect(() => {
-    let origin: { projectId: string; label: HTMLElement; dragging: boolean } | null = null;
-
-    const onPointerDown = (event: PointerEvent) => {
-      if (event.button !== 0 || !(event.target instanceof Element)) return;
-      const label = event.target.closest<HTMLElement>("[data-sidebar=group-label]");
-      const projectId = label?.closest<HTMLElement>(PROJECT_SELECTOR)?.getAttribute("data-sidebar-project-id");
-      if (label === null || projectId === undefined || projectId === null) return;
-      origin = { projectId, label, dragging: false };
-    };
-
-    const onPointerMove = (event: PointerEvent) => {
-      if (origin === null) return;
-      // Count it as a drag only once bb's sortable has actually picked the
-      // row up; dnd-kit marks it aria-pressed. That makes a click, a touch
-      // scroll, or a slide off one of bb's row buttons file nothing, and it
-      // follows bb's own touch long-press without guessing its timing.
-      if (!origin.dragging) {
-        if (origin.label.getAttribute("aria-pressed") !== "true") return;
-        origin.dragging = true;
-      }
-      const { headers: currentHeaders, folders: currentFolders } = latest.current;
-      setTarget(targetAt(event.clientY, currentHeaders, currentFolders));
-    };
-
-    const finish = (event: PointerEvent) => {
-      const started = origin;
-      origin = null;
-      setTarget(undefined);
-      if (started === null || !started.dragging) return;
-      const { headers: currentHeaders, folders: currentFolders, onDrop: drop } = latest.current;
-      drop(started.projectId, targetAt(event.clientY, currentHeaders, currentFolders));
-    };
-    const cancel = () => {
-      origin = null;
-      setTarget(undefined);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") cancel();
-    };
-
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("pointermove", onPointerMove, true);
-    document.addEventListener("pointerup", finish, true);
-    document.addEventListener("pointercancel", cancel, true);
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("pointermove", onPointerMove, true);
-      document.removeEventListener("pointerup", finish, true);
-      document.removeEventListener("pointercancel", cancel, true);
-      document.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, []);
-
-  return target;
-}
-
-// ---------------------------------------------------------------------------
-// UI
 
 interface MenuState {
   folderId: string;
@@ -413,7 +177,7 @@ function FolderHeader({
       )}
       {collapsed ? (
         <span className="shrink-0 normal-case tracking-normal text-subtle-foreground tabular-nums">
-          {folder.projectIds.length}
+          {folder.projectIds.length + folder.threadIds.length}
         </span>
       ) : null}
       {collapsed && needsYou ? (
@@ -567,6 +331,14 @@ function FolderMenu({
   onRename,
   onMove,
   onDelete,
+  onNewFolder,
+  onReparent,
+  threadChoices,
+  onFileThread,
+  projectChoices,
+  onFileProject,
+  collapsed,
+  onSetFolded,
 }: {
   menu: MenuState;
   folders: readonly Folder[];
@@ -574,11 +346,24 @@ function FolderMenu({
   onRename: () => void;
   onMove: (direction: "up" | "down") => void;
   onDelete: () => void;
+  onNewFolder: () => void;
+  onReparent: (parentId: string | null) => void;
+  threadChoices: readonly { id: string; displayTitle: string }[];
+  onFileThread: (threadId: string) => void;
+  projectChoices: readonly { id: string; name: string }[];
+  onFileProject: (projectId: string) => void;
+  collapsed: ReadonlySet<string>;
+  onSetFolded: (ids: readonly string[], folded: boolean) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const scope = usePortalScopeProps();
-  const index = folders.findIndex((folder) => folder.id === menu.folderId);
-  const folder = folders[index];
+  const folder = folders.find((candidate) => candidate.id === menu.folderId);
+  const siblings = folders.filter((candidate) => candidate.parentId === folder?.parentId);
+  const index = folder ? siblings.indexOf(folder) : -1;
+  const descendants = new Set([menu.folderId]);
+  for (const { folder: candidate } of folderTree(folders, new Set())) {
+    if (candidate.parentId !== null && descendants.has(candidate.parentId)) descendants.add(candidate.id);
+  }
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -609,6 +394,7 @@ function FolderMenu({
   }, [menu.anchor]);
 
   if (folder === undefined) return null;
+  const branchIds = [...descendants];
   const select = (action: () => void) => () => {
     onClose();
     action();
@@ -622,11 +408,50 @@ function FolderMenu({
         style={{ left: position.left, top: position.top }}
         className="fixed z-50 w-48 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
       >
+        <MenuItem disabled={branchIds.every((id) => collapsed.has(id))}
+          onSelect={select(() => onSetFolded(branchIds, true))}>
+          Collapse all
+        </MenuItem>
+        <MenuItem disabled={branchIds.every((id) => !collapsed.has(id))}
+          onSelect={select(() => onSetFolded(branchIds, false))}>
+          Expand all
+        </MenuItem>
+        <MenuItem onSelect={select(onNewFolder)}>New subfolder</MenuItem>
+        <label className="block px-2 py-1 text-xs">
+          File thread
+          <select className="mt-1 w-full rounded border border-border bg-background"
+            value="" onChange={(event) => select(() => onFileThread(event.target.value))()}>
+            <option value="" disabled>Choose thread…</option>
+            {threadChoices.map((thread) => (
+              <option key={thread.id} value={thread.id}>{thread.displayTitle}</option>
+            ))}
+          </select>
+        </label>
+        <label className="block px-2 py-1 text-xs">
+          File project
+          <select className="mt-1 w-full rounded border border-border bg-background"
+            value="" onChange={(event) => select(() => onFileProject(event.target.value))()}>
+            <option value="" disabled>Choose project…</option>
+            {projectChoices.map((project) => (
+              <option key={project.id} value={project.id}>{project.name}</option>
+            ))}
+          </select>
+        </label>
+        <label className="block px-2 py-1 text-xs">
+          Move to folder
+          <select className="mt-1 w-full rounded border border-border bg-background"
+            value={folder.parentId ?? ""} onChange={(event) => select(() => onReparent(event.target.value || null))()}>
+            <option value="">Top level</option>
+            {folderTree(folders, new Set()).filter(({ folder: target }) => !descendants.has(target.id)).map(({ folder: target, depth }) => (
+              <option key={target.id} value={target.id}>{"· ".repeat(depth)}{target.name}</option>
+            ))}
+          </select>
+        </label>
         <MenuItem onSelect={select(onRename)}>Rename</MenuItem>
         <MenuItem disabled={index === 0} onSelect={select(() => onMove("up"))}>
           Move up
         </MenuItem>
-        <MenuItem disabled={index === folders.length - 1} onSelect={select(() => onMove("down"))}>
+        <MenuItem disabled={index === siblings.length - 1} onSelect={select(() => onMove("down"))}>
           Move down
         </MenuItem>
         <MenuItem destructive onSelect={select(onDelete)}>
@@ -638,160 +463,293 @@ function FolderMenu({
   );
 }
 
-/**
- * Where the drop lands: one thin rule at the top of the band the project will
- * join — under a folder's header, or across the top of the list for unfiled.
- *
- * A rule rather than a box around the folder heading: bb draws its own drag,
- * so a second highlighted container fights it for attention. Fixed-position
- * and portaled, so marking the target never shifts bb's rows mid-drag.
- */
-function DropIndicator({
-  target,
-  headers,
-}: {
-  target: string | null;
-  headers: ReadonlyMap<string, HTMLElement>;
-}) {
-  const scope = usePortalScopeProps();
-  const container = findContainer();
-  if (container === null) return null;
-  const bounds = container.getBoundingClientRect();
-  const header = target === null ? null : headers.get(target);
-  const top = header === undefined ? null : (header?.getBoundingClientRect().bottom ?? bounds.top);
-  if (top === null) return null;
-  return createPortal(
-    <div {...scope} className="contents">
-      <div
-        aria-hidden="true"
-        style={{ left: bounds.left, top: top - 1, width: bounds.width }}
-        className="pointer-events-none fixed z-50 h-0.5 rounded-full bg-primary"
-      />
-    </div>,
-    document.body,
+function report(error: unknown) {
+  experimental_showErrorToast({ error, fallbackMessage: "Could not update the sidebar." });
+}
+
+function ViewPicker({ dismiss }: ExperimentalSidebarFooterDisclosureProps) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [busy, setBusy] = useState(false);
+  const select = (view: "folders" | "projects" | "sections") => {
+    setBusy(true);
+    rpc.call("view_set", { view }).then(dismiss, report).finally(() => setBusy(false));
+  };
+
+  return (
+    <div aria-label="Sidebar views" className="min-w-36 p-1">
+      <MenuItem disabled={busy} onSelect={() => select("folders")}>Nested Folders</MenuItem>
+      <MenuItem disabled={busy} onSelect={() => select("projects")}>Projects</MenuItem>
+      <MenuItem disabled={busy} onSelect={() => select("sections")}>Sections</MenuItem>
+    </div>
   );
 }
 
-function SidebarFolders() {
+function ThreadRow({
+  thread, location, active, shortcut, onNavigate, onRemove,
+}: {
+  thread: PluginSidebarThread;
+  location: string;
+  active: boolean;
+  shortcut: boolean;
+  onNavigate: () => void;
+  onRemove?: () => void;
+}) {
+  const navigate = useBbNavigate();
+  const sdk = useSdk();
+  const pinLabel = `${thread.isPinned ? "Unpin" : "Pin"} ${thread.displayTitle} in ${location}`;
+  return (
+    <div className={cn("group flex min-w-0 items-center gap-0.5 rounded-md px-1 hover:bg-state-hover", active && "bg-state-hover")}>
+      <button
+        type="button"
+        aria-label={pinLabel}
+        title={pinLabel}
+        aria-pressed={thread.isPinned}
+        className={cn(
+          "shrink-0 rounded p-0.5 hover:bg-state-hover focus:opacity-100 pointer-coarse:opacity-100",
+          thread.isPinned ? "text-primary" : "text-subtle-foreground opacity-0 group-hover:opacity-100",
+        )}
+        onClick={() => {
+          const args = { threadId: thread.id };
+          const action = thread.isPinned ? sdk.threads.unpin(args) : sdk.threads.pin(args);
+          action.catch(report);
+        }}
+      >
+        <HugeiconsIcon icon={thread.isPinned ? PinIcon : PinOffIcon} size={13} aria-hidden="true" />
+      </button>
+      <ThreadStatusGlyph indicator={thread.indicator} size="compact" />
+      <a
+        href={thread.href}
+        title={thread.displayTitle}
+        aria-current={active ? "page" : undefined}
+        data-sidebar-thread-shortcut-target={shortcut ? "" : undefined}
+        data-sidebar-thread-id={shortcut ? thread.id : undefined}
+        className="min-w-0 flex-1 truncate px-1 py-1 text-xs text-foreground aria-[current=page]:font-semibold"
+        onClick={(event) => {
+          if (event.button !== 0 || event.altKey || event.shiftKey) return;
+          event.preventDefault();
+          navigate.toThread(thread.id, { split: event.metaKey || event.ctrlKey });
+          onNavigate();
+        }}
+      >
+        {thread.displayTitle}
+      </a>
+      {onRemove && (
+        <button type="button" aria-label={`Remove ${thread.displayTitle} from folder`}
+          className="shrink-0 px-1 text-subtle-foreground opacity-0 group-hover:opacity-100 focus:opacity-100 pointer-coarse:opacity-100"
+          onClick={onRemove}>×</button>
+      )}
+      <ThreadActionsMenu
+        thread={thread}
+        trigger={(props) => (
+          <button {...props} type="button" aria-label={`Actions for ${thread.displayTitle}`}
+            className="shrink-0 rounded p-0.5 text-subtle-foreground opacity-0 group-hover:opacity-100 focus:opacity-100 pointer-coarse:opacity-100">
+            <Icon name="MoreHorizontal" className="size-3.5" aria-hidden="true" />
+          </button>
+        )}
+      />
+    </div>
+  );
+}
+
+function ThreadGroup({
+  title, folded, onToggle, children,
+}: {
+  title: string;
+  folded: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <section aria-label={title}>
+      <button
+        type="button"
+        className="flex h-7 w-full items-center gap-1 rounded-md px-1 text-left text-xs font-semibold hover:bg-state-hover"
+        aria-expanded={!folded}
+        onClick={onToggle}
+      >
+        <Icon name="ChevronRight" className={cn("size-3", !folded && "rotate-90")} aria-hidden="true" />
+        {title}
+      </button>
+      {!folded && <div className="pl-3">{children}</div>}
+    </section>
+  );
+}
+
+const PROJECT_DRAG_KIND = "application/x-bb-nested-project";
+
+function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const rpc = useRpc<typeof rpcContract>();
   const folders = useFolders(rpc);
-  const { collapsed, toggle: toggleCollapsed, expand } = useCollapsed();
-  useRevealActiveProject(folders, collapsed, expand);
-  const { threads } = experimental_useSidebarThreads();
+  const { collapsed, toggle, expand, setFolded } = useCollapsed();
+  useRevealActiveProject(folders, expand);
+  const navigate = useBbNavigate();
+  const { threads, projects, status } = experimental_useSidebarThreads();
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [namingParent, setNamingParent] = useState<string | null>(null);
 
-  // One host element per folder, created lazily and reused across renders so
-  // the portals below keep a stable target.
-  const headers = useRef(new Map<string, HTMLElement>()).current;
-  const footer = useRef<HTMLElement | null>(null);
-  footer.current ??= createHost("footer");
-  for (const folder of folders) if (!headers.has(folder.id)) headers.set(folder.id, createHost("header"));
-  for (const [id, host] of headers) {
-    if (!folders.some((folder) => folder.id === id)) {
-      host.remove();
-      headers.delete(id);
-    }
+  const activeThreads = threads.filter((thread) => !thread.isArchived && !thread.isHidden);
+  const byId = new Map(activeThreads.map((thread) => [thread.id, thread]));
+  const byProject = new Map(projects.map((project) => [project.id, project]));
+  const filedIds = new Set(folders.flatMap((folder) => folder.threadIds));
+  const pinned = sortedPins(activeThreads);
+  const unfiled = activeThreads.filter((thread) => !thread.isPinned && !filedIds.has(thread.id));
+  const pinsByFolder = folderPins(folders, activeThreads);
+  const tree = folderTree(folders, collapsed);
+  const needsAttention = new Set<string>();
+  for (const { folder } of [...tree].reverse()) {
+    if (folder.threadIds.some((id) => {
+      const thread = byId.get(id);
+      return thread?.hasPendingInteraction || thread?.isUnread;
+    })) needsAttention.add(folder.id);
+    if (needsAttention.has(folder.id) && folder.parentId !== null) needsAttention.add(folder.parentId);
   }
-  const layout = useRef<LayoutInput | null>(null);
-  layout.current = { folders, collapsed, headers, footer: footer.current };
 
-  // Re-apply whenever bb re-renders its list (a new project, a new thread,
-  // a remount) and whenever folders or fold state change.
-  const sync = useCallback(() => {
-    const list = findProjectList();
-    if (list !== null && layout.current !== null) applyLayout(list.container, list.blocks, layout.current);
-  }, []);
-  useEffect(() => {
-    let frame = 0;
-    const observer = new MutationObserver(() => {
-      if (frame !== 0) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        sync();
-      });
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-    return () => {
-      observer.disconnect();
-      cancelAnimationFrame(frame);
-      clearLayout();
-    };
-  }, [sync]);
-  useEffect(sync, [sync, folders, collapsed]);
-
-  const report = (error: unknown) => console.warn("[simple-sidebar-folders]", error);
-  const createFolder = (name: string) => {
-    rpc.call("folder_create", { name }).catch(report);
+  const createFolder = (name: string, parentId?: string) => {
+    rpc.call("folder_create", { name, parentId }).catch(report);
+  };
+  const assignProject = (projectId: string, folderId: string | null) => {
+    if (!byProject.has(projectId)) return;
+    if (folderId !== null) expand(folderId);
+    rpc.call("project_assign", { projectId, folderId }).catch(report);
   };
   const closeMenu = useCallback(() => setMenu(null), []);
 
-  const assign = useCallback(
-    (projectId: string, folderId: string | null) => {
-      const owner = folders.find((folder) => folder.projectIds.includes(projectId))?.id ?? null;
-      if (owner === folderId) return;
-      rpc.call("project_assign", { projectId, folderId }).catch(report);
-    },
-    [folders, rpc],
+  const row = (thread: PluginSidebarThread, location: string, shortcut: boolean, onRemove?: () => void) => (
+    <ThreadRow key={thread.id} thread={thread} location={location}
+      active={activeThreadId === thread.id} shortcut={shortcut} onNavigate={onNavigate} onRemove={onRemove} />
   );
-  const dropTarget = useSortableDragTarget(headers, folders, assign);
-
-  // A folded folder still signals a thread that is waiting on you.
-  const projectsNeedingYou = new Set(
-    threads
-      .filter((thread) => !thread.isArchived && (thread.hasPendingInteraction || thread.isUnread))
-      .map((thread) => thread.projectId),
-  );
-
-  const folderOf = new Map<string, Folder>();
-  for (const folder of folders) for (const id of folder.projectIds) folderOf.set(id, folder);
 
   return (
-    <>
-      {dropTarget === undefined ? null : <DropIndicator target={dropTarget} headers={headers} />}
-      {folders.map((folder) => {
-        const host = headers.get(folder.id);
-        if (host === undefined) return null;
-        return createPortal(
-          <FolderHeader
-            folder={folder}
-            collapsed={collapsed.has(folder.id)}
-            needsYou={folder.projectIds.some((id) => projectsNeedingYou.has(id))}
-            editing={editingId === folder.id}
-            onToggle={() => toggleCollapsed(folder.id)}
-            onOpenMenu={(anchor) => setMenu({ folderId: folder.id, anchor })}
-            onRename={(name) => {
-              setEditingId(null);
-              rpc.call("folder_rename", { id: folder.id, name }).catch(report);
+    <div className="min-w-0 space-y-2 px-2 pb-3" aria-label="Nested Folders">
+      {status === "error" && <p role="status" className="px-1 text-xs">Could not load threads.</p>}
+      {pinned.length > 0 && (
+        <ThreadGroup title="Pinned" folded={collapsed.has(PINNED_GROUP)} onToggle={() => toggle(PINNED_GROUP)}>
+          {pinned.map((thread) => row(thread, "Pinned", true))}
+        </ThreadGroup>
+      )}
+      {tree.filter(({ visible }) => visible).map(({ folder, depth }) => {
+        const isCollapsed = collapsed.has(folder.id);
+        const pinIds = pinsByFolder.get(folder.id) ?? [];
+        const direct = new Set(folder.threadIds);
+        const rowIds = [...pinIds, ...folder.threadIds.filter((id) => !byId.get(id)?.isPinned)];
+        return (
+          <section key={folder.id} aria-label={folder.name} style={{ paddingInlineStart: depth * 12 }}
+            onDragOver={(event) => {
+              if (event.dataTransfer.types.includes(PROJECT_DRAG_KIND)) event.preventDefault();
             }}
-            onCancelRename={() => setEditingId(null)}
-          />,
-          host,
-          folder.id,
+            onDrop={(event) => {
+              const projectId = event.dataTransfer.getData(PROJECT_DRAG_KIND);
+              if (!projectId) return;
+              event.preventDefault();
+              assignProject(projectId, folder.id);
+            }}>
+            <FolderHeader
+              folder={folder}
+              collapsed={isCollapsed}
+              needsYou={needsAttention.has(folder.id)}
+              editing={editingId === folder.id}
+              onToggle={() => toggle(folder.id)}
+              onOpenMenu={(anchor) => setMenu({ folderId: folder.id, anchor })}
+              onRename={(name) => {
+                setEditingId(null);
+                rpc.call("folder_rename", { id: folder.id, name }).catch(report);
+              }}
+              onCancelRename={() => setEditingId(null)}
+            />
+            {!isCollapsed && (
+              <div className="pl-3">
+                {rowIds.map((id) => {
+                  const thread = byId.get(id);
+                  if (!thread) return null;
+                  return row(thread, folder.name, !thread.isPinned, direct.has(id) ? () => {
+                    rpc.call("thread_assign", { threadId: id, folderId: null }).catch(report);
+                  } : undefined);
+                })}
+                {folder.projectIds.map((projectId) => {
+                  const project = byProject.get(projectId);
+                  if (!project) return null;
+                  return (
+                    <div key={projectId} className="group flex items-center rounded-md px-1 hover:bg-state-hover"
+                      draggable onDragStart={(event) => {
+                        event.dataTransfer.setData(PROJECT_DRAG_KIND, projectId);
+                        event.dataTransfer.effectAllowed = "move";
+                      }}>
+                      <a href={project.href} title={`New thread in project ${project.name}`}
+                        className="flex min-w-0 flex-1 items-center gap-1 truncate py-1 text-xs text-subtle-foreground"
+                        onClick={(event) => {
+                          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+                          event.preventDefault();
+                          navigate.toCompose({ projectId, focusPrompt: true });
+                          onNavigate();
+                        }}>
+                        <Icon name="FolderGit" className="size-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{project.name}</span>
+                      </a>
+                      <button type="button" aria-label={`Remove project ${project.name} from folder`}
+                        className="shrink-0 px-1 text-subtle-foreground opacity-0 group-hover:opacity-100 focus:opacity-100 pointer-coarse:opacity-100"
+                        onClick={() => assignProject(projectId, null)}>×</button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {namingParent === folder.id && (
+              <div className="flex h-7 items-center pl-4">
+                <NameInput initial="" placeholder="Subfolder name"
+                  onSubmit={(name) => { setNamingParent(null); createFolder(name, folder.id); }}
+                  onCancel={() => setNamingParent(null)} />
+              </div>
+            )}
+          </section>
         );
       })}
-      {createPortal(<NewFolderRow onCreate={createFolder} />, footer.current)}
-      {menu !== null ? (
+      {unfiled.length > 0 && (
+        <ThreadGroup title="Unfiled" folded={collapsed.has(UNFILED_GROUP)} onToggle={() => toggle(UNFILED_GROUP)}>
+          {unfiled.map((thread) => row(thread, "Unfiled", true))}
+        </ThreadGroup>
+      )}
+      <NewFolderRow onCreate={createFolder} />
+      {menu !== null && (
         <FolderMenu
           menu={menu}
           folders={folders}
           onClose={closeMenu}
           onRename={() => setEditingId(menu.folderId)}
-          onMove={(direction) => {
-            rpc.call("folder_move", { id: menu.folderId, direction }).catch(report);
+          onNewFolder={() => { expand(menu.folderId); setNamingParent(menu.folderId); }}
+          threadChoices={activeThreads}
+          projectChoices={projects}
+          onFileProject={(id) => assignProject(id, menu.folderId)}
+          collapsed={collapsed}
+          onSetFolded={setFolded}
+          onFileThread={(threadId) => {
+            expand(menu.folderId);
+            rpc.call("thread_assign", { threadId, folderId: menu.folderId }).catch(report);
           }}
-          onDelete={() => {
-            rpc.call("folder_delete", { id: menu.folderId }).catch(report);
+          onReparent={(parentId) => {
+            if (parentId !== null) expand(parentId);
+            rpc.call("folder_reparent", { id: menu.folderId, parentId }).catch(report);
           }}
+          onMove={(direction) => rpc.call("folder_move", { id: menu.folderId, direction }).catch(report)}
+          onDelete={() => rpc.call("folder_delete", { id: menu.folderId }).catch(report)}
         />
-      ) : null}
-    </>
+      )}
+    </div>
   );
 }
 
 export default definePluginApp((app) => {
-  app.slots.experimental_appOverlay({
-    id: "simple-sidebar-folders",
+  app.slots.experimental_threadList({
+    id: "folders",
+    title: "Nested Folders",
+    description: "File threads in a custom folder tree.",
     component: SidebarFolders,
+  });
+  app.experimental_sidebarFooter.register({
+    kind: "disclosure",
+    id: "views",
+    label: "Sidebar views",
+    icon: "Folder",
+    component: ViewPicker,
   });
 });
