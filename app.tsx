@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { PinIcon, PinOffIcon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
 import {
   definePluginApp,
+  experimental_useProviders,
   experimental_useSidebarThreads,
+  experimental_ProviderIcon as ProviderIcon,
   experimental_ThreadActionsMenu as ThreadActionsMenu,
+  experimental_THREAD_ACTION_GROUPS,
   experimental_ThreadStatusGlyph as ThreadStatusGlyph,
   experimental_showErrorToast,
   useBbContext,
@@ -14,12 +15,12 @@ import {
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
-  useSdk,
 } from "@get-bb/plugin-sdk/app";
 import type {
   ExperimentalSidebarFooterDisclosureProps,
   PluginSidebarThread,
   PluginThreadListProps,
+  PluginProvidersState,
 } from "@get-bb/plugin-sdk/app";
 import type { Folder, SidebarView, rpcContract } from "./server";
 import { Icon } from "@/components/ui/icon";
@@ -122,6 +123,23 @@ function folderTree(folders: readonly Folder[], collapsed: ReadonlySet<string>) 
   }
   visit(null, 0, true);
   return result;
+}
+
+function useFolderActionData() {
+  const rpc = useRpc<typeof rpcContract>();
+  const folders = useFolders(rpc);
+  return useMemo(() => {
+    const paths = new Map<string, string>();
+    const threadFolders = new Map<string, string>();
+    const choices = folderTree(folders, new Set()).map(({ folder }) => {
+      const parentPath = folder.parentId === null ? undefined : paths.get(folder.parentId);
+      const label = parentPath ? `${parentPath} / ${folder.name}` : folder.name;
+      paths.set(folder.id, label);
+      for (const id of folder.threadIds) threadFolders.set(id, folder.id);
+      return { id: folder.id, label };
+    });
+    return { rpc, paths, threadFolders, choices };
+  }, [folders, rpc]);
 }
 
 function useRevealActiveProject(folders: readonly Folder[], expand: (id: string) => void) {
@@ -486,39 +504,20 @@ function ViewPicker({ dismiss }: ExperimentalSidebarFooterDisclosureProps) {
 }
 
 function ThreadRow({
-  thread, location, active, shortcut, onNavigate, onRemove,
+  thread, provider, active, shortcut, onNavigate, onRemove,
 }: {
   thread: PluginSidebarThread;
-  location: string;
+  provider?: PluginProvidersState["providers"][number];
   active: boolean;
   shortcut: boolean;
   onNavigate: () => void;
   onRemove?: () => void;
 }) {
   const navigate = useBbNavigate();
-  const sdk = useSdk();
-  const pinLabel = `${thread.isPinned ? "Unpin" : "Pin"} ${thread.displayTitle} in ${location}`;
   return (
     <div className={cn("group flex min-w-0 items-center gap-0.5 rounded-md px-1 hover:bg-state-hover", active && "bg-state-hover")}>
-      <button
-        type="button"
-        aria-label={pinLabel}
-        title={pinLabel}
-        aria-pressed={thread.isPinned}
-        disabled={thread.isArchived}
-        className={cn(
-          "shrink-0 rounded p-0.5 hover:bg-state-hover focus:opacity-100 pointer-coarse:opacity-100 disabled:invisible",
-          thread.isPinned ? "text-primary" : "text-subtle-foreground opacity-0 group-hover:opacity-100",
-        )}
-        onClick={() => {
-          const args = { threadId: thread.id };
-          const action = thread.isPinned ? sdk.threads.unpin(args) : sdk.threads.pin(args);
-          action.catch(report);
-        }}
-      >
-        <HugeiconsIcon icon={thread.isPinned ? PinIcon : PinOffIcon} size={13} aria-hidden="true" />
-      </button>
-      <ThreadStatusGlyph indicator={thread.indicator} archived={thread.isArchived} size="compact" />
+      <ProviderIcon providerKind="agent" provider={provider ?? { id: thread.providerId }}
+        className="size-3.5 shrink-0" aria-label={provider?.displayName ?? thread.providerId} />
       <a
         href={thread.href}
         title={thread.displayTitle}
@@ -535,6 +534,7 @@ function ThreadRow({
       >
         {thread.displayTitle}
       </a>
+      <ThreadStatusGlyph indicator={thread.indicator} archived={thread.isArchived} size="compact" />
       {onRemove && (
         <button type="button" aria-label={`Remove ${thread.displayTitle} from folder`}
           className="shrink-0 px-1 text-subtle-foreground opacity-0 group-hover:opacity-100 focus:opacity-100 pointer-coarse:opacity-100"
@@ -586,6 +586,8 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
   useRevealActiveProject(folders, expand);
   const navigate = useBbNavigate();
   const { threads, projects, status } = experimental_useSidebarThreads();
+  const { providers } = experimental_useProviders();
+  const providersById = new Map(providers.map((provider) => [provider.id, provider]));
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [namingParent, setNamingParent] = useState<string | null>(null);
@@ -617,8 +619,8 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
   };
   const closeMenu = useCallback(() => setMenu(null), []);
 
-  const row = (thread: PluginSidebarThread, location: string, shortcut: boolean, onRemove?: () => void) => (
-    <ThreadRow key={thread.id} thread={thread} location={location}
+  const row = (thread: PluginSidebarThread, shortcut: boolean, onRemove?: () => void) => (
+    <ThreadRow key={thread.id} thread={thread} provider={providersById.get(thread.providerId)}
       active={activeThreadId === thread.id} shortcut={shortcut} onNavigate={onNavigate} onRemove={onRemove} />
   );
 
@@ -627,7 +629,7 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
       {status === "error" && <p role="status" className="px-1 text-xs">Could not load threads.</p>}
       {pinned.length > 0 && (
         <ThreadGroup title="Pinned" folded={collapsed.has(PINNED_GROUP)} onToggle={() => toggle(PINNED_GROUP)}>
-          {pinned.map((thread) => row(thread, "Pinned", true))}
+          {pinned.map((thread) => row(thread, true))}
         </ThreadGroup>
       )}
       {tree.filter(({ visible }) => visible).map(({ folder, depth }) => {
@@ -664,7 +666,7 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
                 {rowIds.map((id) => {
                   const thread = byId.get(id);
                   if (!thread) return null;
-                  return row(thread, folder.name, !thread.isPinned, direct.has(id) ? () => {
+                  return row(thread, !thread.isPinned, direct.has(id) ? () => {
                     rpc.call("thread_assign", { threadId: id, folderId: null }).catch(report);
                   } : undefined);
                 })}
@@ -708,7 +710,7 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
       })}
       {unfiled.length > 0 && (
         <ThreadGroup title="Unfiled" folded={collapsed.has(UNFILED_GROUP)} onToggle={() => toggle(UNFILED_GROUP)}>
-          {unfiled.map((thread) => row(thread, "Unfiled", true))}
+          {unfiled.map((thread) => row(thread, true))}
         </ThreadGroup>
       )}
       <NewFolderRow onCreate={createFolder} />
@@ -751,6 +753,8 @@ function RecentActivity({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const { threads, status, experimental_archived: archive } = experimental_useSidebarThreads({
     experimental_lifecycles: filter === "all" ? ["active", "archived"] : [filter],
   });
+  const { providers } = experimental_useProviders();
+  const providersById = new Map(providers.map((provider) => [provider.id, provider]));
   const ordered = threads
     .filter((thread) => !thread.isHidden && (filter === "all" || thread.isArchived === (filter === "archived")))
     .sort((a, b) => lastActivity(b) - lastActivity(a) || b.createdAt - a.createdAt);
@@ -771,7 +775,7 @@ function RecentActivity({ activeThreadId, onNavigate }: PluginThreadListProps) {
         </select>
       </div>
       {ordered.map((thread) => (
-        <ThreadRow key={thread.id} thread={thread} location="Recent Activity"
+        <ThreadRow key={thread.id} thread={thread} provider={providersById.get(thread.providerId)}
           active={thread.id === activeThreadId} shortcut onNavigate={onNavigate} />
       ))}
       {(status === "error" || archive?.status === "error") && (
@@ -791,6 +795,41 @@ function RecentActivity({ activeThreadId, onNavigate }: PluginThreadListProps) {
 }
 
 export default definePluginApp((app) => {
+  app.slots.experimental_threadAction({
+    id: "move-to-folder",
+    title: "Move to folder",
+    icon: "Folder",
+    group: experimental_THREAD_ACTION_GROUPS.organize,
+    order: 200,
+    useData: useFolderActionData,
+    item: ({ thread, data }) => {
+      if (thread.isHidden || data.choices.length === 0) return null;
+      const current = data.threadFolders.get(thread.id) ?? "unfiled";
+      return {
+        label: "Move to folder",
+        icon: "Folder",
+        detail: data.paths.get(current) ?? "Unfiled",
+        choices: {
+          items: [
+            ...data.choices.map((choice) => ({ ...choice, selected: choice.id === current })),
+            { id: "unfiled", label: "Unfiled", selected: current === "unfiled" },
+          ],
+        },
+        run: async ({ value }) => {
+          if (!value || value === current) return;
+          try {
+            const result = await data.rpc.call("thread_assign", {
+              threadId: thread.id,
+              folderId: value === "unfiled" ? null : value,
+            });
+            if (!result.ok) throw new Error("That folder no longer exists.");
+          } catch (error) {
+            report(error);
+          }
+        },
+      };
+    },
+  });
   app.slots.experimental_threadList({
     id: "folders",
     title: "Nested Folders",

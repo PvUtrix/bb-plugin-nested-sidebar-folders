@@ -53,7 +53,10 @@
     "category": "thread-management",
     "screenshots": [
       "./screenshots/nested-folders.jpg",
-      "./screenshots/folder-menu.jpg"
+      "./screenshots/folder-menu.jpg",
+      "./screenshots/thread-menu.jpg",
+      "./screenshots/move-to-folder-menu.jpg",
+      "./screenshots/sidebar-views-menu.jpg"
     ]
   },
   "scripts": {

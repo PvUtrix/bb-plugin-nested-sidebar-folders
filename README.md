@@ -2,7 +2,7 @@
 
 Organize threads and project shortcuts in a dedicated BB sidebar. Folders can contain subfolders, threads, and project shortcuts.
 
-![Example BB sidebar with fictional Work and Personal folders, nested Engineering and Releases folders, and a pinned release checklist](screenshots/nested-folders.jpg)
+<img src="screenshots/nested-folders.jpg" width="405" alt="BB sidebar with Codex, Claude Code, and Pi icons beside fictional threads in three levels of folders">
 
 *Example workspace with fictional projects and threads.*
 
@@ -33,9 +33,28 @@ shortcuts for starting threads in those projects.
 
 - A folder’s **⋯** menu has **Collapse all** and **Expand all** for that folder and its subfolders.
 - Use **New folder** at the end of the list, or **New subfolder** in a folder's menu.
+- Use **Move to folder** from a thread’s **⋯** menu in any sidebar view. Choose a folder by its full path or choose **Unfiled** to remove the assignment.
 - Use **File thread** or **File project** in a folder's menu to put something inside.
   You can also drag an existing project shortcut onto another folder heading.
 - The folder menu also lets you rename, move, or delete it.
+
+## Menus in the demo
+
+**Folder menu** · Create a subfolder, file a thread or project, or collapse an entire branch.
+
+<img src="screenshots/folder-menu.jpg" width="620" alt="Work folder menu with Collapse all, Expand all, New subfolder, File thread, and File project">
+
+**Thread menu** · Pin or unpin a thread from its **⋯** menu.
+
+<img src="screenshots/thread-menu.jpg" width="405" alt="Thread actions menu showing Unpin and Move to folder">
+
+**Move to folder** · Choose from full folder paths or select **Unfiled**.
+
+<img src="screenshots/move-to-folder-menu.jpg" width="631" alt="Move to folder submenu with Work / Engineering / Releases selected">
+
+**Sidebar views** · Switch views from the sidebar footer.
+
+<img src="screenshots/sidebar-views-menu.jpg" width="405" alt="Sidebar views menu showing Nested Folders, Recent Activity, Projects, and Sections">
 
 ## Storage
 
@@ -75,10 +94,9 @@ Existing flat folder records are read as top-level folders.
 
 ### Pinning threads
 
-Use the pin button beside a thread link. BB keeps one pin per thread. It appears
-first in the thread's folder and in each ancestor folder, as well as in BB's
-global Pinned group. Pins without a direct folder link appear in Pinned. Unpinning from any copy
-removes the pin at every level.
+Open the thread’s **⋯** menu and choose **Pin** or **Unpin**. Pinned threads appear
+at the top of their folder, each ancestor folder, and the sidebar’s **Pinned** group.
+Unpinning from any copy clears the pin at every level.
 
 ## License
 
