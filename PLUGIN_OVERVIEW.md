@@ -4,10 +4,15 @@ Create folders and subfolders for clients, operations, and personal work. A
 folder can hold threads from different BB projects and shortcuts for starting
 new threads in those projects. Each conversation opens in its original workspace.
 
-File a thread from its own menu in any sidebar view. Use folder menus to file
-projects or to collapse or expand a whole branch. Threads without a folder appear together in **Unfiled**.
-When you pin a filed thread, it appears in its folder, in each ancestor folder,
-and in **Pinned** at the top.
+Start a conversation from a folder’s **New thread here** action. BB opens its
+composer with the destination folder shown above the prompt. You can choose a
+project or personal workspace before sending.
+
+Use **Move to folder** from a thread’s menu in any sidebar view to pick an
+existing folder or create one under any parent. Drag threads to reorder them or
+move them between folders. Threads without a folder appear in **Unfiled**.
+Pinned threads appear in their folder, in each ancestor folder, and in
+**Pinned** at the top. Drag a pinned row to change its order in all those places.
 
 ## Switch views from the sidebar
 

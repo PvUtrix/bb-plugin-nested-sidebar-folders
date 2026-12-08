@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import type { DragEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   definePluginApp,
+  experimental_NewThreadComposer as NewThreadComposer,
   experimental_useProviders,
   experimental_useSidebarThreads,
   experimental_ProviderIcon as ProviderIcon,
@@ -15,10 +16,12 @@ import {
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
+  useSdk,
 } from "@get-bb/plugin-sdk/app";
 import type {
   ExperimentalSidebarFooterDisclosureProps,
   PluginSidebarThread,
+  PluginNavPanelProps,
   PluginThreadListProps,
   PluginProvidersState,
 } from "@get-bb/plugin-sdk/app";
@@ -31,6 +34,29 @@ import { folderPins, sortedPins } from "@/lib/folder-pins";
 const COLLAPSED_KEY = "bb-plugin-simple-sidebar-folders:collapsed";
 const PINNED_GROUP = "view:pinned";
 const UNFILED_GROUP = "view:unfiled";
+const PROJECT_DRAG_KIND = "application/x-bb-nested-project";
+const THREAD_DRAG_KIND = "application/x-bb-nested-thread";
+const NEW_FOLDER_CHOICE = "new-folder";
+const FOLDER_COMPOSER_PATH = "new-thread";
+
+interface CreateFolderRequest {
+  threadId: string;
+  parentId: string;
+  choices: readonly { id: string; label: string }[];
+}
+
+const folderPickerEvents = new EventTarget();
+
+type DropSide = "before" | "after";
+
+function dropSide(event: DragEvent<HTMLElement>): DropSide {
+  const { top, height } = event.currentTarget.getBoundingClientRect();
+  return event.clientY < top + height / 2 ? "before" : "after";
+}
+
+function leftDropTarget(event: DragEvent<HTMLElement>): boolean {
+  return !(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget));
+}
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 
@@ -138,8 +164,133 @@ function useFolderActionData() {
       for (const id of folder.threadIds) threadFolders.set(id, folder.id);
       return { id: folder.id, label };
     });
-    return { rpc, paths, threadFolders, choices };
+    return { rpc, folders, paths, threadFolders, choices };
   }, [folders, rpc]);
+}
+
+function FolderComposerPage({ subPath }: PluginNavPanelProps) {
+  const { rpc, folders, paths } = useFolderActionData();
+  const sdk = useSdk();
+  const navigate = useBbNavigate();
+  const folder = folders.find(({ id }) => id === subPath);
+  if (!folder) {
+    return <p className="p-4 text-sm text-subtle-foreground">Select a folder from the sidebar to start a thread.</p>;
+  }
+
+  return (
+    <section className="h-full overflow-auto p-4 md:p-6">
+      <div className="mx-auto w-full max-w-3xl space-y-3">
+        <div className="flex items-center gap-2 text-sm text-subtle-foreground">
+          <Icon name="Folder" className="size-4 shrink-0" aria-hidden="true" />
+          <span>{paths.get(folder.id)}</span>
+        </div>
+        <NewThreadComposer
+          key={folder.id}
+          draftKey={`nested-sidebar-folders:new-thread:${folder.id}`}
+          defaultProjectId={folder.projectIds.length === 1 ? folder.projectIds[0] : undefined}
+          focusRequest={1}
+          layout="document"
+          onSubmit={async (request) => {
+            const thread = await sdk.threads.spawn(request);
+            try {
+              const { ok } = await rpc.call("thread_assign", { threadId: thread.id, folderId: folder.id });
+              if (!ok) throw new Error("The folder no longer exists.");
+            } catch (error) {
+              report(new Error(`The thread started, but could not be filed in ${folder.name}.`, { cause: error }));
+            }
+            navigate.toThread(thread.id);
+          }}
+        />
+      </div>
+    </section>
+  );
+}
+
+function FolderPickerOverlay() {
+  const [request, setRequest] = useState<CreateFolderRequest | null>(null);
+  useEffect(() => {
+    const open = (event: Event) => setRequest((event as CustomEvent<CreateFolderRequest>).detail);
+    folderPickerEvents.addEventListener(NEW_FOLDER_CHOICE, open);
+    return () => folderPickerEvents.removeEventListener(NEW_FOLDER_CHOICE, open);
+  }, []);
+
+  return request && <CreateFolderDialog request={request} dismiss={() => setRequest(null)} />;
+}
+
+function CreateFolderDialog({ request, dismiss }: { request: CreateFolderRequest; dismiss: () => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const scope = usePortalScopeProps();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const [name, setName] = useState("");
+  const [parentId, setParentId] = useState(request.parentId);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    dialog.current?.showModal();
+    nameInput.current?.focus();
+  }, []);
+
+  return createPortal(
+    <div {...scope} className="contents">
+      <dialog ref={dialog} aria-label="New folder"
+        className="fixed inset-0 m-auto w-11/12 max-w-sm rounded-lg border border-border bg-popover p-4 text-popover-foreground shadow-lg backdrop:bg-black/40"
+        onKeyDownCapture={(event) => {
+          if (event.key !== "Escape") return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (!saving) dismiss();
+        }}
+        onCancel={(event) => {
+          event.preventDefault();
+          if (!saving) dismiss();
+        }}>
+        <form className="space-y-3" onSubmit={async (event) => {
+          event.preventDefault();
+          if (saving || !name.trim()) return;
+          setSaving(true);
+          setMessage("");
+          try {
+            await rpc.call("folder_create", { name: name.trim(), parentId: parentId || null, threadId: request.threadId });
+            dismiss();
+          } catch (error) {
+            setMessage(error instanceof Error ? error.message : "Could not create the folder.");
+            setSaving(false);
+          }
+        }}>
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <Icon name="FolderPlus" className="size-4" aria-hidden="true" />
+            New folder
+          </h2>
+          <label className="block text-xs">
+            Folder name
+            <input ref={nameInput} value={name} onChange={(event) => setName(event.target.value)}
+              required maxLength={80} disabled={saving}
+              className="mt-1 block w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm" />
+          </label>
+          <label className="block text-xs">
+            Parent folder
+            <select value={parentId} onChange={(event) => setParentId(event.target.value)} disabled={saving}
+              className="mt-1 block w-full truncate rounded-md border border-border bg-background px-2 py-1.5 text-sm">
+              <option value="">Top level</option>
+              {request.choices.map((folder) => <option key={folder.id} value={folder.id}>{folder.label}</option>)}
+            </select>
+          </label>
+          {message && <p role="alert" className="text-xs text-destructive">{message}</p>}
+          <div className="flex justify-end gap-2">
+            <button type="button" disabled={saving} onClick={dismiss}
+              className="rounded-md px-3 py-1.5 text-xs hover:bg-state-hover">Cancel</button>
+            <button type="submit" disabled={saving || !name.trim()}
+              className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50">
+              {saving ? "Creating…" : "Create and move"}
+            </button>
+          </div>
+        </form>
+      </dialog>
+    </div>,
+    document.body,
+  );
 }
 
 function useRevealActiveProject(folders: readonly Folder[], expand: (id: string) => void) {
@@ -350,6 +501,7 @@ function FolderMenu({
   onMove,
   onDelete,
   onNewFolder,
+  onNewThread,
   onReparent,
   threadChoices,
   onFileThread,
@@ -365,6 +517,7 @@ function FolderMenu({
   onMove: (direction: "up" | "down") => void;
   onDelete: () => void;
   onNewFolder: () => void;
+  onNewThread: () => void;
   onReparent: (parentId: string | null) => void;
   threadChoices: readonly { id: string; displayTitle: string }[];
   onFileThread: (threadId: string) => void;
@@ -426,6 +579,7 @@ function FolderMenu({
         style={{ left: position.left, top: position.top }}
         className="fixed z-50 w-48 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
       >
+        <MenuItem onSelect={select(onNewThread)}>New thread here</MenuItem>
         <MenuItem disabled={branchIds.every((id) => collapsed.has(id))}
           onSelect={select(() => onSetFolded(branchIds, true))}>
           Collapse all
@@ -504,7 +658,7 @@ function ViewPicker({ dismiss }: ExperimentalSidebarFooterDisclosureProps) {
 }
 
 function ThreadRow({
-  thread, provider, active, shortcut, onNavigate, onRemove,
+  thread, provider, active, shortcut, onNavigate, onRemove, drag,
 }: {
   thread: PluginSidebarThread;
   provider?: PluginProvidersState["providers"][number];
@@ -512,14 +666,44 @@ function ThreadRow({
   shortcut: boolean;
   onNavigate: () => void;
   onRemove?: () => void;
+  drag?: { start: (threadId: string) => void; place?: (side: DropSide) => void };
 }) {
   const navigate = useBbNavigate();
+  const [hoverSide, setHoverSide] = useState<DropSide | null>(null);
   return (
-    <div className={cn("group flex min-w-0 items-center gap-0.5 rounded-md px-1 hover:bg-state-hover", active && "bg-state-hover")}>
+    <div
+      className={cn("group relative flex min-w-0 items-center gap-0.5 rounded-md px-1 hover:bg-state-hover",
+        active && "bg-state-hover", drag && "cursor-grab",
+        drag?.place && hoverSide && "after:pointer-events-none after:absolute after:inset-x-0 after:h-0.5 after:bg-primary",
+        hoverSide === "before" ? "after:top-0" : "after:bottom-0")}
+      draggable={drag !== undefined}
+      onDragStart={drag && ((event) => {
+        event.dataTransfer.setData(THREAD_DRAG_KIND, thread.id);
+        event.dataTransfer.effectAllowed = "move";
+        drag.start(thread.id);
+      })}
+      onDragOver={drag?.place && ((event) => {
+        if (!event.dataTransfer.types.includes(THREAD_DRAG_KIND)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        setHoverSide(dropSide(event));
+      })}
+      onDragLeave={drag && ((event) => {
+        if (leftDropTarget(event)) setHoverSide(null);
+      })}
+      onDrop={drag?.place && ((event) => {
+        if (!event.dataTransfer.getData(THREAD_DRAG_KIND)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setHoverSide(null);
+        drag.place?.(dropSide(event));
+      })}
+    >
       <ProviderIcon providerKind="agent" provider={provider ?? { id: thread.providerId }}
         className="size-3.5 shrink-0" aria-label={provider?.displayName ?? thread.providerId} />
       <a
         href={thread.href}
+        draggable={drag ? false : undefined}
         title={thread.displayTitle}
         aria-current={active ? "page" : undefined}
         data-sidebar-thread-shortcut-target={shortcut ? "" : undefined}
@@ -577,10 +761,9 @@ function ThreadGroup({
   );
 }
 
-const PROJECT_DRAG_KIND = "application/x-bb-nested-project";
-
 function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const rpc = useRpc<typeof rpcContract>();
+  const sdk = useSdk();
   const folders = useFolders(rpc);
   const { collapsed, toggle, expand, setFolded } = useCollapsed();
   useRevealActiveProject(folders, expand);
@@ -591,9 +774,12 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [namingParent, setNamingParent] = useState<string | null>(null);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [hoverFolderId, setHoverFolderId] = useState<string | null>(null);
 
   const activeThreads = threads.filter((thread) => !thread.isArchived && !thread.isHidden);
   const byId = new Map(activeThreads.map((thread) => [thread.id, thread]));
+  const draggedThread = draggedId === null ? undefined : byId.get(draggedId);
   const byProject = new Map(projects.map((project) => [project.id, project]));
   const filedIds = new Set(folders.flatMap((folder) => folder.threadIds));
   const pinned = sortedPins(activeThreads);
@@ -619,13 +805,50 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
   };
   const closeMenu = useCallback(() => setMenu(null), []);
 
-  const row = (thread: PluginSidebarThread, shortcut: boolean, onRemove?: () => void) => (
-    <ThreadRow key={thread.id} thread={thread} provider={providersById.get(thread.providerId)}
-      active={activeThreadId === thread.id} shortcut={shortcut} onNavigate={onNavigate} onRemove={onRemove} />
-  );
+  const endDrag = () => {
+    setDraggedId(null);
+    setHoverFolderId(null);
+  };
+  const placeInFolder = (threadId: string, folderId: string, position?: { anchorId: string; side: DropSide }) => {
+    endDrag();
+    rpc.call("thread_assign", position ? { threadId, folderId, position } : { threadId, folderId }).then(({ ok }) => {
+      if (!ok) throw new Error("The drop target moved or was removed. Try again.");
+      expand(folderId);
+    }).catch(report);
+  };
+  const placePin = (threadId: string, anchorId: string, side: DropSide) => {
+    endDrag();
+    const otherPins = pinned.filter((thread) => thread.id !== threadId);
+    const anchorIndex = otherPins.findIndex((thread) => thread.id === anchorId);
+    if (anchorIndex === -1) return;
+    const index = anchorIndex + (side === "after" ? 1 : 0);
+    sdk.threads.reorderPinned({
+      threadId,
+      previousThreadId: otherPins[index - 1]?.id ?? null,
+      nextThreadId: otherPins[index]?.id ?? null,
+    }).catch(report);
+  };
+  const row = (thread: PluginSidebarThread, shortcut: boolean, folder?: { id: string; direct: boolean }) => {
+    let place: ((side: DropSide) => void) | undefined;
+    if (draggedThread && draggedThread.id !== thread.id && draggedThread.isPinned === thread.isPinned) {
+      if (thread.isPinned) {
+        place = (side) => placePin(draggedThread.id, thread.id, side);
+      } else if (folder?.direct) {
+        place = (side) => placeInFolder(draggedThread.id, folder.id, { anchorId: thread.id, side });
+      }
+    }
+    return (
+      <ThreadRow key={thread.id} thread={thread} provider={providersById.get(thread.providerId)}
+        active={activeThreadId === thread.id} shortcut={shortcut} onNavigate={onNavigate}
+        drag={{ start: setDraggedId, place }}
+        onRemove={folder?.direct ? () => {
+          rpc.call("thread_assign", { threadId: thread.id, folderId: null }).catch(report);
+        } : undefined} />
+    );
+  };
 
   return (
-    <div className="min-w-0 space-y-2 px-2 pb-3" aria-label="Nested Folders">
+    <div className="min-w-0 space-y-2 px-2 pb-3" aria-label="Nested Folders" onDragEnd={endDrag}>
       {status === "error" && <p role="status" className="px-1 text-xs">Could not load threads.</p>}
       {pinned.length > 0 && (
         <ThreadGroup title="Pinned" folded={collapsed.has(PINNED_GROUP)} onToggle={() => toggle(PINNED_GROUP)}>
@@ -648,27 +871,42 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
               event.preventDefault();
               assignProject(projectId, folder.id);
             }}>
-            <FolderHeader
-              folder={folder}
-              collapsed={isCollapsed}
-              needsYou={needsAttention.has(folder.id)}
-              editing={editingId === folder.id}
-              onToggle={() => toggle(folder.id)}
-              onOpenMenu={(anchor) => setMenu({ folderId: folder.id, anchor })}
-              onRename={(name) => {
-                setEditingId(null);
-                rpc.call("folder_rename", { id: folder.id, name }).catch(report);
+            <div className={cn("rounded-md", hoverFolderId === folder.id && "ring-1 ring-inset ring-primary")}
+              onDragOver={(event) => {
+                if (!draggedThread || !event.dataTransfer.types.includes(THREAD_DRAG_KIND)) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                setHoverFolderId(folder.id);
               }}
-              onCancelRename={() => setEditingId(null)}
-            />
+              onDragLeave={(event) => {
+                if (leftDropTarget(event)) setHoverFolderId(null);
+              }}
+              onDrop={(event) => {
+                if (!draggedThread || event.dataTransfer.getData(THREAD_DRAG_KIND) !== draggedThread.id) return;
+                event.preventDefault();
+                event.stopPropagation();
+                placeInFolder(draggedThread.id, folder.id);
+              }}>
+              <FolderHeader
+                folder={folder}
+                collapsed={isCollapsed}
+                needsYou={needsAttention.has(folder.id)}
+                editing={editingId === folder.id}
+                onToggle={() => toggle(folder.id)}
+                onOpenMenu={(anchor) => setMenu({ folderId: folder.id, anchor })}
+                onRename={(name) => {
+                  setEditingId(null);
+                  rpc.call("folder_rename", { id: folder.id, name }).catch(report);
+                }}
+                onCancelRename={() => setEditingId(null)}
+              />
+            </div>
             {!isCollapsed && (
               <div className="pl-3">
                 {rowIds.map((id) => {
                   const thread = byId.get(id);
                   if (!thread) return null;
-                  return row(thread, !thread.isPinned, direct.has(id) ? () => {
-                    rpc.call("thread_assign", { threadId: id, folderId: null }).catch(report);
-                  } : undefined);
+                  return row(thread, !thread.isPinned, { id: folder.id, direct: direct.has(id) });
                 })}
                 {folder.projectIds.map((projectId) => {
                   const project = byProject.get(projectId);
@@ -721,6 +959,7 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
           onClose={closeMenu}
           onRename={() => setEditingId(menu.folderId)}
           onNewFolder={() => { expand(menu.folderId); setNamingParent(menu.folderId); }}
+          onNewThread={() => navigate.toPluginPanel(FOLDER_COMPOSER_PATH, { subPath: menu.folderId })}
           threadChoices={activeThreads}
           projectChoices={projects}
           onFileProject={(id) => assignProject(id, menu.folderId)}
@@ -795,6 +1034,15 @@ function RecentActivity({ activeThreadId, onNavigate }: PluginThreadListProps) {
 }
 
 export default definePluginApp((app) => {
+  app.slots.navPanel({
+    id: FOLDER_COMPOSER_PATH,
+    path: FOLDER_COMPOSER_PATH,
+    title: "New thread",
+    icon: "Folder",
+    component: FolderComposerPage,
+    experimental_hideFromNavigation: true,
+  });
+  app.slots.experimental_appOverlay({ id: "folder-picker", component: FolderPickerOverlay });
   app.slots.experimental_threadAction({
     id: "move-to-folder",
     title: "Move to folder",
@@ -803,7 +1051,7 @@ export default definePluginApp((app) => {
     order: 200,
     useData: useFolderActionData,
     item: ({ thread, data }) => {
-      if (thread.isHidden || data.choices.length === 0) return null;
+      if (thread.isHidden) return null;
       const current = data.threadFolders.get(thread.id) ?? "unfiled";
       return {
         label: "Move to folder",
@@ -811,12 +1059,19 @@ export default definePluginApp((app) => {
         detail: data.paths.get(current) ?? "Unfiled",
         choices: {
           items: [
+            { id: NEW_FOLDER_CHOICE, label: "New folder…", icon: "FolderPlus" },
             ...data.choices.map((choice) => ({ ...choice, selected: choice.id === current })),
             { id: "unfiled", label: "Unfiled", selected: current === "unfiled" },
           ],
         },
         run: async ({ value }) => {
           if (!value || value === current) return;
+          if (value === NEW_FOLDER_CHOICE) {
+            folderPickerEvents.dispatchEvent(new CustomEvent<CreateFolderRequest>(NEW_FOLDER_CHOICE, {
+              detail: { threadId: thread.id, parentId: current === "unfiled" ? "" : current, choices: data.choices },
+            }));
+            return;
+          }
           try {
             const result = await data.rpc.call("thread_assign", {
               threadId: thread.id,

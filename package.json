@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-nested-sidebar-folders",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Organize BB threads and project shortcuts in a dedicated nested folder view.",
   "license": "MIT",
@@ -25,7 +25,7 @@
   },
   "bb": {
     "name": "Nested Sidebar Folders",
-    "description": "Organize threads in nested folders, see pins at every level, and switch to Projects, Sections, or Recent Activity.",
+    "description": "Start, move, and reorder threads in nested folders. Keep pins visible and switch between folder, project, section, and recent views.",
     "branding": {
       "icon": "Folder"
     },
@@ -54,6 +54,7 @@
     "screenshots": [
       "./screenshots/nested-folders.jpg",
       "./screenshots/folder-menu.jpg",
+      "./screenshots/folder-composer.jpg",
       "./screenshots/thread-menu.jpg",
       "./screenshots/move-to-folder-menu.jpg",
       "./screenshots/sidebar-views-menu.jpg"

@@ -22,6 +22,11 @@ const nameSchema = z.string().trim().min(1).max(80);
 const viewSchema = z.enum(["folders", "recent", "projects", "sections"]);
 export type SidebarView = z.infer<typeof viewSchema>;
 
+const threadPositionSchema = z.object({
+  anchorId: z.string(),
+  side: z.enum(["before", "after"]),
+});
+
 export const rpcContract = defineRpcContract({
   view_set: {
     input: z.object({ view: viewSchema }),
@@ -32,7 +37,11 @@ export const rpcContract = defineRpcContract({
     output: z.object({ folders: z.array(folderSchema) }),
   },
   folder_create: {
-    input: z.object({ name: nameSchema, parentId: z.string().nullable().optional() }),
+    input: z.object({
+      name: nameSchema,
+      parentId: z.string().nullable().optional(),
+      threadId: z.string().optional(),
+    }),
     output: folderSchema,
   },
   folder_rename: {
@@ -52,7 +61,11 @@ export const rpcContract = defineRpcContract({
     output: z.object({ ok: z.boolean() }),
   },
   thread_assign: {
-    input: z.object({ threadId: z.string(), folderId: z.string().nullable() }),
+    input: z.object({
+      threadId: z.string(),
+      folderId: z.string().nullable(),
+      position: threadPositionSchema.optional(),
+    }),
     output: z.object({ ok: z.boolean() }),
   },
   project_assign: {
@@ -75,12 +88,18 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish(FOLDERS_CHANGED, {});
   }
 
-  async function create(name: string, parentId: string | null = null): Promise<Folder> {
+  async function create(name: string, parentId: string | null = null, threadId?: string): Promise<Folder> {
     const folders = await read();
     if (parentId !== null && !folders.some((folder) => folder.id === parentId)) {
       throw new Error("Parent folder no longer exists.");
     }
     const folder: Folder = { id: randomUUID().slice(0, 8), name, projectIds: [], parentId, threadIds: [] };
+    if (threadId !== undefined) {
+      for (const existing of folders) {
+        existing.threadIds = existing.threadIds.filter((id) => id !== threadId);
+      }
+      folder.threadIds.push(threadId);
+    }
     await write([...folders, folder]);
     return folder;
   }
@@ -146,12 +165,25 @@ export default async function plugin(bb: BbPluginApi) {
     return true;
   }
 
-  async function assignThread(threadId: string, folderId: string | null): Promise<boolean> {
+  async function assignThread(
+    threadId: string,
+    folderId: string | null,
+    position?: z.infer<typeof threadPositionSchema>,
+  ): Promise<boolean> {
     const folders = await read();
-    if (folderId !== null && !folders.some((folder) => folder.id === folderId)) return false;
+    const destination = folders.find((folder) => folder.id === folderId);
+    if (folderId !== null && !destination) return false;
+    if (position && (!destination?.threadIds.includes(position.anchorId) || position.anchorId === threadId)) {
+      return false;
+    }
     for (const folder of folders) {
       folder.threadIds = folder.threadIds.filter((id) => id !== threadId);
-      if (folder.id === folderId) folder.threadIds.push(threadId);
+    }
+    if (destination) {
+      const index = position
+        ? destination.threadIds.indexOf(position.anchorId) + (position.side === "after" ? 1 : 0)
+        : destination.threadIds.length;
+      destination.threadIds.splice(index, 0, threadId);
     }
     await write(folders);
     return true;
@@ -194,9 +226,11 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     view_set: ({ view }) => mutate(() => setView(view)),
     folders_list: async () => ({ folders: await read() }),
-    folder_create: ({ name, parentId }) => mutate(() => create(name, parentId)),
+    folder_create: ({ name, parentId, threadId }) => mutate(() => create(name, parentId, threadId)),
     folder_reparent: async ({ id, parentId }) => ({ ok: await mutate(() => reparent(id, parentId)) }),
-    thread_assign: async ({ threadId, folderId }) => ({ ok: await mutate(() => assignThread(threadId, folderId)) }),
+    thread_assign: async ({ threadId, folderId, position }) => ({
+      ok: await mutate(() => assignThread(threadId, folderId, position)),
+    }),
     folder_rename: async ({ id, name }) => ({ ok: await mutate(() => rename(id, name)) }),
     folder_delete: async ({ id }) => ({ ok: await mutate(() => remove(id)) }),
     folder_move: async ({ id, direction }) => ({ ok: await mutate(() => move(id, direction)) }),
