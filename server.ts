@@ -7,6 +7,7 @@
 import { randomUUID } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { askText, buildWorkMap, DAY_MS, type WorkGroup, type WorkRow, type WorkThread } from "./lib/work-map.ts";
 
 const folderSchema = z.object({
   id: z.string(),
@@ -15,10 +16,13 @@ const folderSchema = z.object({
   projectIds: z.array(z.string()),
   parentId: z.string().nullable().default(null),
   threadIds: z.array(z.string()).default([]),
+  /** Words that bring an unfiled thread into this folder's view. */
+  words: z.array(z.string()).default([]),
 });
 export type Folder = z.infer<typeof folderSchema>;
 
 const nameSchema = z.string().trim().min(1).max(80);
+const wordsSchema = z.array(z.string().trim().min(2).max(60)).max(60);
 const viewSchema = z.enum(["folders", "recent", "projects", "sections"]);
 export type SidebarView = z.infer<typeof viewSchema>;
 
@@ -27,7 +31,37 @@ const threadPositionSchema = z.object({
   side: z.enum(["before", "after"]),
 });
 
+const indexedThreadSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  ask: z.string(),
+  projectId: z.string(),
+  originPluginId: z.string().nullable(),
+  parentThreadId: z.string().nullable(),
+  sourceThreadId: z.string().nullable(),
+  createdAt: z.number(),
+  activeAt: z.number(),
+  isArchived: z.boolean(),
+  isHot: z.boolean(),
+});
+
+const gistSchema = z.object({ ask: z.string(), reply: z.string() });
+
 export const rpcContract = defineRpcContract({
+  /** Archived threads, which the sidebar does not hold, so lines of work stay whole. */
+  archived_index: {
+    input: z.null(),
+    output: z.object({ threads: z.array(indexedThreadSchema) }),
+  },
+  /** What each thread set out to do and its latest reply, shortened. */
+  thread_gists: {
+    input: z.object({ ids: z.array(z.string()).max(40) }),
+    output: z.object({ gists: z.record(z.string(), gistSchema) }),
+  },
+  folder_words: {
+    input: z.object({ id: z.string(), words: wordsSchema }),
+    output: z.object({ ok: z.boolean() }),
+  },
   view_set: {
     input: z.object({ view: viewSchema }),
     output: z.object({ ok: z.boolean() }),
@@ -76,9 +110,19 @@ export const rpcContract = defineRpcContract({
 
 /** Realtime channel app.tsx refetches on. Empty payload: always re-read. */
 export const FOLDERS_CHANGED = "folders-changed";
+export const ARCHIVE_CHANGED = "archive-changed";
 const KV_KEY = "folders";
 
 export default async function plugin(bb: BbPluginApi) {
+  bb.settings.define({
+    suggestFolders: {
+      type: "boolean",
+      label: "Suggest folders",
+      description: "Show a suggested destination at the top of Move to folder.",
+      default: true,
+    },
+  });
+
   async function read(): Promise<Folder[]> {
     const parsed = z.array(folderSchema).safeParse(await bb.storage.kv.get(KV_KEY));
     return parsed.success ? parsed.data : [];
@@ -93,7 +137,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (parentId !== null && !folders.some((folder) => folder.id === parentId)) {
       throw new Error("Parent folder no longer exists.");
     }
-    const folder: Folder = { id: randomUUID().slice(0, 8), name, projectIds: [], parentId, threadIds: [] };
+    const folder: Folder = { id: randomUUID().slice(0, 8), name, projectIds: [], parentId, threadIds: [], words: [] };
     if (threadId !== undefined) {
       for (const existing of folders) {
         existing.threadIds = existing.threadIds.filter((id) => id !== threadId);
@@ -189,6 +233,101 @@ export default async function plugin(bb: BbPluginApi) {
     return true;
   }
 
+  async function setWords(id: string, words: readonly string[]): Promise<boolean> {
+    const folders = await read();
+    const folder = folders.find((candidate) => candidate.id === id);
+    if (folder === undefined) return false;
+    folder.words = [...new Set(words.map((word) => word.toLowerCase()))];
+    await write(folders);
+    return true;
+  }
+
+  type ListedThread = Awaited<ReturnType<typeof bb.sdk.threads.list>>[number];
+  async function listThreads(archived: boolean): Promise<ListedThread[]> {
+    const limit = 200;
+    const threads: ListedThread[] = [];
+    for (;;) {
+      const page = await bb.sdk.threads.list({ archived, limit, offset: threads.length });
+      threads.push(...page);
+      if (page.length < limit) return threads;
+    }
+  }
+  const indexed = (thread: ListedThread): WorkThread => ({
+    id: thread.id,
+    title: thread.title ?? "",
+    ask: thread.titleFallback ?? "",
+    projectId: thread.projectId,
+    originPluginId: thread.originPluginId,
+    parentThreadId: thread.parentThreadId,
+    sourceThreadId: thread.sourceThreadId,
+    createdAt: thread.createdAt,
+    activeAt: Math.max(thread.latestAttentionAt, thread.statusChangedAt),
+    isArchived: thread.archivedAt !== null,
+    isHot: thread.archivedAt === null
+      && (thread.status !== "idle" && thread.status !== "error" || thread.hasPendingInteraction || thread.pinnedAt !== null),
+  });
+
+  // Several windows ask at once; one read serves them for a short while.
+  let archivedIndex: { at: number; threads: Promise<WorkThread[]> } | null = null;
+  function readArchived(): Promise<WorkThread[]> {
+    if (archivedIndex && Date.now() - archivedIndex.at < 30_000) return archivedIndex.threads;
+    const threads = listThreads(true).then((list) => list.map(indexed));
+    const entry = { at: Date.now(), threads };
+    archivedIndex = entry;
+    threads.catch(() => {
+      if (archivedIndex === entry) archivedIndex = null;
+    });
+    return threads;
+  }
+
+  for (const event of ["thread.archived", "thread.unarchived"] as const) {
+    bb.events.on(event, () => {
+      archivedIndex = null;
+      bb.realtime.publish(ARCHIVE_CHANGED, {});
+    });
+  }
+
+  type Gist = z.infer<typeof gistSchema>;
+  const plain = (text: string, limit: number) => {
+    const line = askText(text).replace(/^\/(?:goal|plan)\s+/, "")
+      .replace(/!?\[([^\]]*)\]\([^)]*(?:\)|$)/g, "$1").replace(/[*_`#>|]+/g, "").replace(/\s+/g, " ").trim();
+    // bb's previews stop at a fixed length, often inside a word.
+    const cut = text.length >= 150 && !/[.!?…)]$/.test(line);
+    return line.length > limit || cut ? `${line.slice(0, limit - 1).replace(/\s+\S*$/, "")}…` : line;
+  };
+  const gists = new Map<string, { at: number; gist: Gist }>();
+  async function readGists(ids: readonly string[]): Promise<Record<string, Gist>> {
+    const stale = [...new Set(ids)].filter((id) => Date.now() - (gists.get(id)?.at ?? 0) > 60_000);
+    const readNext = async (): Promise<void> => {
+      for (let id = stale.pop(); id !== undefined; id = stale.pop()) {
+        try {
+          const items = (await bb.sdk.threads.conversationOutline({ threadId: id })).items
+            .filter(({ preview }) => preview.trim() !== "")
+            .sort((a, b) => a.messageSeq - b.messageSeq);
+          gists.set(id, {
+            at: Date.now(),
+            gist: {
+              ask: plain(items.find(({ role }) => role === "user")?.preview ?? "", 280),
+              reply: plain(items.findLast(({ role }) => role === "assistant")?.preview ?? "", 280),
+            },
+          });
+        } catch (error) {
+          bb.log.warn(`could not read the outline of ${id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: 4 }, readNext));
+    return Object.fromEntries(ids.flatMap((id) => {
+      const known = gists.get(id);
+      return known === undefined ? [] : [[id, known.gist]];
+    }));
+  }
+
+  async function overview(days: number | null) {
+    const [folders, open, archived] = await Promise.all([read(), listThreads(false), readArchived()]);
+    return buildWorkMap({ folders, threads: [...open.map(indexed), ...archived], now: Date.now(), days });
+  }
+
   let pending: Promise<unknown> = Promise.resolve();
   function mutate<T>(operation: () => Promise<T>): Promise<T> {
     const result = pending.then(operation);
@@ -225,6 +364,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     view_set: ({ view }) => mutate(() => setView(view)),
+    archived_index: async () => ({ threads: await readArchived() }),
+    thread_gists: async ({ ids }) => ({ gists: await readGists(ids) }),
+    folder_words: async ({ id, words }) => ({ ok: await mutate(() => setWords(id, words)) }),
     folders_list: async () => ({ folders: await read() }),
     folder_create: ({ name, parentId, threadId }) => mutate(() => create(name, parentId, threadId)),
     folder_reparent: async ({ id, parentId }) => ({ ok: await mutate(() => reparent(id, parentId)) }),
@@ -241,6 +383,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   const usage = [
     "Usage:",
+    "  bb nested-sidebar-folders overview [--days <n>|--all] [--json]",
+    "  bb nested-sidebar-folders words <folder-id> [<word or phrase>, ...|none]",
     "  bb nested-sidebar-folders list [--json]",
     "  bb nested-sidebar-folders create <name> [--parent <folder-id>]",
     "  bb nested-sidebar-folders reparent <folder-id> <parent-id|none>",
@@ -255,6 +399,16 @@ export default async function plugin(bb: BbPluginApi) {
     name: "nested-sidebar-folders",
     summary: "Group sidebar projects into collapsible folders",
     commands: [
+      {
+        name: "overview",
+        summary: "Show the folders and threads being worked on now",
+        usage: "bb nested-sidebar-folders overview [--days <n>|--all] [--json]",
+      },
+      {
+        name: "words",
+        summary: "Show or set the words that bring unfiled threads into a folder",
+        usage: "bb nested-sidebar-folders words <folder-id> [<word or phrase>, ...|none]",
+      },
       { name: "list", summary: "List folders and their projects", usage: "bb nested-sidebar-folders list [--json]" },
       { name: "create", summary: "Create a folder", usage: "bb nested-sidebar-folders create <name>" },
       { name: "reparent", summary: "Move a folder under another folder", usage: "bb nested-sidebar-folders reparent <folder-id> <parent-id|none>" },
@@ -285,6 +439,65 @@ export default async function plugin(bb: BbPluginApi) {
         case "help":
         case "--help":
           return ok(usage);
+        case "overview": {
+          const all = args.length === 1 && args[0] === "--all";
+          const days = args.length === 2 && args[0] === "--days" ? Number(args[1]) : args.length === 0 ? 3 : NaN;
+          if (!all && !(days > 0 && days <= 365)) break;
+          const map = await overview(all ? null : days);
+          const age = (at: number) => {
+            const hours = (Date.now() - at) / (DAY_MS / 24);
+            return hours < 24 ? `${Math.max(0, Math.round(hours))}h` : `${Math.round(hours / 24)}d`;
+          };
+          if (json) {
+            const row = ({ thread, link, placedBy, earlierRuns, branches }: WorkRow): object => ({
+              id: thread.id, title: thread.title || askText(thread.ask), activeAt: thread.activeAt, placedBy, link,
+              earlierRuns: earlierRuns.map(({ id }) => id), branches: branches.map(row),
+            });
+            const group = (item: WorkGroup): object => ({
+              id: item.folder.id, name: item.folder.name, active: item.active, quiet: item.quiet,
+              threads: item.rows.map(row), folders: item.groups.filter(({ active }) => active > 0).map(group),
+            });
+            return ok(JSON.stringify({
+              active: map.active,
+              folders: map.groups.filter(({ active }) => active > 0).map(group),
+              unsorted: map.unsorted.map(row),
+            }));
+          }
+          const lines = [`${map.active} threads in view`];
+          const marks = { continued: "> ", sub: "+ ", fork: "/ " };
+          const printRow = (row: WorkRow, depth: number) => {
+            const runs = row.earlierRuns.length ? ` (+${row.earlierRuns.length} earlier runs)` : "";
+            const auto = row.placedBy === "filed" ? "" : "  ~";
+            lines.push(`${"  ".repeat(depth)}${row.link ? marks[row.link.kind] : "- "}${(row.thread.title || askText(row.thread.ask) || row.thread.id).slice(0, 80)}  ${age(row.thread.activeAt)}${runs}${auto}`);
+            for (const branch of row.branches) printRow(branch, depth + 1);
+          };
+          const printGroup = (item: WorkGroup) => {
+            if (item.active === 0) return;
+            lines.push(`${"  ".repeat(item.depth)}${item.folder.name}  (${item.active} active, ${item.quiet} quiet)`);
+            item.groups.forEach(printGroup);
+            for (const row of item.rows) printRow(row, item.depth + 1);
+          };
+          map.groups.forEach(printGroup);
+          if (map.unsorted.length > 0) {
+            lines.push("Not sorted");
+            for (const row of map.unsorted) printRow(row, 1);
+          }
+          lines.push("", "> continued from   + sub-thread of   / forked from   ~ placed automatically");
+          return ok(lines.join("\n"));
+        }
+        case "words": {
+          const [id, ...rest] = args;
+          if (id === undefined) break;
+          if (rest.length === 0) {
+            const folder = (await read()).find((candidate) => candidate.id === id);
+            if (!folder) return unknownFolder(id);
+            return ok(json ? JSON.stringify({ words: folder.words }) : folder.words.join(", ") || "No words; the folder's name is used.");
+          }
+          const text = rest.join(" ");
+          const words = wordsSchema.safeParse(text === "none" ? [] : text.split(",").map((word) => word.trim()).filter(Boolean));
+          if (!words.success) break;
+          return (await mutate(() => setWords(id, words.data))) ? ok(`Saved ${words.data.length} words for ${id}`) : unknownFolder(id);
+        }
         case "list": {
           const folders = await read();
           const projects = await bb.sdk.projects.list({ includePersonal: true });
@@ -336,7 +549,7 @@ export default async function plugin(bb: BbPluginApi) {
           const [id, ...rest] = args;
           const name = nameSchema.safeParse(rest.join(" "));
           if (id === undefined || !name.success) break;
-          return (await rename(id, name.data)) ? ok(`Renamed ${id}`) : unknownFolder(id);
+          return (await mutate(() => rename(id, name.data))) ? ok(`Renamed ${id}`) : unknownFolder(id);
         }
         case "delete": {
           const [id] = args;

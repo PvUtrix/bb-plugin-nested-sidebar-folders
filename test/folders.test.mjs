@@ -6,6 +6,7 @@ async function setup(records = []) {
   let stored = structuredClone(records);
   let rpc;
   await plugin({
+    settings: { define() {} },
     storage: {
       kv: {
         get: async () => structuredClone(stored),
@@ -13,6 +14,7 @@ async function setup(records = []) {
       },
     },
     realtime: { publish() {} },
+    events: { on() {} },
     rpc: { register(_contract, handlers) { rpc = handlers; } },
     cli: { register() {} },
   });
@@ -83,4 +85,13 @@ test("creating a destination files the thread and preserves its assignment if th
   assert.equal(folders[1].id, destination.id);
   assert.equal(folders[1].parentId, "work");
   assert.deepEqual(folders.map(({ threadIds }) => threadIds), [["other"], ["thread"]]);
+});
+
+test("auto-sort words are saved in lower case without repeats and survive other edits", async () => {
+  const rpc = await setup([{ id: "work", name: "Work", projectIds: [] }]);
+  assert.deepEqual(await rpc.folder_words({ id: "work", words: ["Kiosk", "kiosk", "Ticket Hall"] }), { ok: true });
+  await rpc.folder_rename({ id: "work", name: "Venue" });
+  const { folders } = await rpc.folders_list();
+  assert.deepEqual([folders[0].name, folders[0].words], ["Venue", ["kiosk", "ticket hall"]]);
+  assert.deepEqual(await rpc.folder_words({ id: "missing", words: [] }), { ok: false });
 });

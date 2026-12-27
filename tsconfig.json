@@ -6,8 +6,9 @@
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
     "lib": [
-      "ES2022",
-      "DOM"
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
     ],
     "types": [
       "node"
@@ -18,7 +19,8 @@
       ]
     },
     "noEmit": true,
-    "skipLibCheck": false
+    "skipLibCheck": false,
+    "allowImportingTsExtensions": true
   },
   "include": [
     "server.ts",
