@@ -13,10 +13,9 @@ import {
   experimental_showErrorToast,
   useBbContext,
   useBbNavigate,
-  useRealtime,
-  useRealtimeConnectionState,
   useRpc,
   useSdk,
+  useSettings,
 } from "@get-bb/plugin-sdk/app";
 import type {
   ExperimentalSidebarFooterDisclosureProps,
@@ -30,10 +29,16 @@ import { Icon } from "@/components/ui/icon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { cn } from "@/lib/utils";
 import { folderPins, sortedPins } from "@/lib/folder-pins";
+import { makeFolderSuggester } from "@/lib/folder-suggestions";
+import { useDays, useFolders, useWork, type ShownThread } from "@/lib/work-data";
+import type { LinkKind, WorkGroup, WorkRow } from "@/lib/work-map";
+import { ACTIVE_WORK_PATH, ActiveWorkPage, DaysPicker, LINK_LABEL } from "@/components/active-work";
 
 const COLLAPSED_KEY = "bb-plugin-simple-sidebar-folders:collapsed";
 const PINNED_GROUP = "view:pinned";
-const UNFILED_GROUP = "view:unfiled";
+const UNSORTED_GROUP = "view:unfiled";
+/** Branches beyond this many start folded under their thread. */
+const BRANCHES_SHOWN = 3;
 const PROJECT_DRAG_KIND = "application/x-bb-nested-project";
 const THREAD_DRAG_KIND = "application/x-bb-nested-thread";
 const NEW_FOLDER_CHOICE = "new-folder";
@@ -58,31 +63,8 @@ function leftDropTarget(event: DragEvent<HTMLElement>): boolean {
   return !(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget));
 }
 
-type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
-
 // ---------------------------------------------------------------------------
 // Data
-
-function useFolders(rpc: Rpc) {
-  const [folders, setFolders] = useState<Folder[]>([]);
-  const refetch = useCallback(() => {
-    rpc.call("folders_list").then(
-      (result) => setFolders(result.folders),
-      (error) => console.warn("[simple-sidebar-folders] list failed", error),
-    );
-  }, [rpc]);
-  useEffect(refetch, [refetch]);
-  useRealtime("folders-changed", refetch);
-  // Realtime signals are not replayed, so re-read after a reconnect.
-  const connection = useRealtimeConnectionState();
-  const wasConnected = useRef(false);
-  useEffect(() => {
-    if (connection !== "connected") return;
-    if (wasConnected.current) refetch();
-    wasConnected.current = true;
-  }, [connection, refetch]);
-  return folders;
-}
 
 /**
  * Folded folder ids, per client. localStorage rather than plugin storage: a
@@ -166,6 +148,18 @@ function useFolderActionData() {
     });
     return { rpc, folders, paths, threadFolders, choices };
   }, [folders, rpc]);
+}
+
+function useThreadFilingData() {
+  const data = useFolderActionData();
+  const { values } = useSettings();
+  const { threads, projects } = experimental_useSidebarThreads({ experimental_lifecycles: ["active", "archived"] });
+  const enabled = values?.suggestFolders !== false;
+  const suggest = useMemo(() => {
+    if (!enabled) return undefined;
+    return makeFolderSuggester(data.folders, threads, projects, data.threadFolders);
+  }, [enabled, data.folders, data.threadFolders, threads, projects]);
+  return { ...data, suggest };
 }
 
 function FolderComposerPage({ subPath }: PluginNavPanelProps) {
@@ -293,19 +287,24 @@ function CreateFolderDialog({ request, dismiss }: { request: CreateFolderRequest
   );
 }
 
-function useRevealActiveProject(folders: readonly Folder[], expand: (id: string) => void) {
+function useRevealActiveFolder(
+  folders: readonly Folder[],
+  threadFolder: (threadId: string) => string | undefined,
+  expand: (id: string) => void,
+) {
   const { projectId, threadId } = useBbContext();
   const revealed = useRef<string | null>(null);
+  const placedIn = threadId === null ? undefined : threadFolder(threadId);
   useEffect(() => {
-    const key = threadId ?? projectId;
+    const key = threadId === null ? projectId : `${threadId}:${placedIn ?? ""}`;
     if (key === null || key === revealed.current || folders.length === 0) return;
     revealed.current = key;
-    const owner = folders.find((folder) => threadId !== null && folder.threadIds.includes(threadId))
+    const owner = folders.find((folder) => folder.id === placedIn)
       ?? folders.find((folder) => projectId !== null && folder.projectIds.includes(projectId));
     for (let folder = owner; folder; folder = folders.find((candidate) => candidate.id === folder?.parentId)) {
       expand(folder.id);
     }
-  }, [projectId, threadId, folders, expand]);
+  }, [projectId, threadId, placedIn, folders, expand]);
 }
 
 interface MenuState {
@@ -316,6 +315,8 @@ interface MenuState {
 function FolderHeader({
   folder,
   collapsed,
+  active,
+  quiet,
   needsYou,
   editing,
   onToggle,
@@ -325,6 +326,8 @@ function FolderHeader({
 }: {
   folder: Folder;
   collapsed: boolean;
+  active: number;
+  quiet: number;
   needsYou: boolean;
   editing: boolean;
   onToggle: () => void;
@@ -345,8 +348,9 @@ function FolderHeader({
         <span className="min-w-0 truncate">{folder.name}</span>
       )}
       {collapsed ? (
-        <span className="shrink-0 normal-case tracking-normal text-subtle-foreground tabular-nums">
-          {folder.projectIds.length + folder.threadIds.length}
+        <span title={quiet > 0 ? `${active} in view, ${quiet} quiet` : undefined}
+          className="shrink-0 normal-case tracking-normal text-subtle-foreground tabular-nums">
+          {active}
         </span>
       ) : null}
       {collapsed && needsYou ? (
@@ -391,11 +395,17 @@ function FolderHeader({
 function NameInput({
   initial,
   placeholder,
+  label = "Folder name",
+  maxLength = 80,
+  allowEmpty = false,
   onSubmit,
   onCancel,
 }: {
   initial: string;
   placeholder?: string;
+  label?: string;
+  maxLength?: number;
+  allowEmpty?: boolean;
   onSubmit: (name: string) => void;
   onCancel: () => void;
 }) {
@@ -405,7 +415,7 @@ function NameInput({
     if (done.current) return;
     done.current = true;
     const name = value.trim();
-    if (submit && name !== "" && name !== initial) onSubmit(name);
+    if (submit && (allowEmpty || name !== "") && name !== initial) onSubmit(name);
     else onCancel();
   };
   const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -416,9 +426,9 @@ function NameInput({
     <input
       autoFocus
       value={value}
-      maxLength={80}
+      maxLength={maxLength}
       placeholder={placeholder}
-      aria-label="Folder name"
+      aria-label={label}
       onChange={(event) => setValue(event.target.value)}
       onKeyDown={onKeyDown}
       onBlur={() => finish(true)}
@@ -502,6 +512,7 @@ function FolderMenu({
   onDelete,
   onNewFolder,
   onNewThread,
+  onWords,
   onReparent,
   threadChoices,
   onFileThread,
@@ -518,6 +529,7 @@ function FolderMenu({
   onDelete: () => void;
   onNewFolder: () => void;
   onNewThread: () => void;
+  onWords: () => void;
   onReparent: (parentId: string | null) => void;
   threadChoices: readonly { id: string; displayTitle: string }[];
   onFileThread: (threadId: string) => void;
@@ -619,6 +631,7 @@ function FolderMenu({
             ))}
           </select>
         </label>
+        <MenuItem onSelect={select(onWords)}>Auto-sort words…</MenuItem>
         <MenuItem onSelect={select(onRename)}>Rename</MenuItem>
         <MenuItem disabled={index === 0} onSelect={select(() => onMove("up"))}>
           Move up
@@ -658,7 +671,7 @@ function ViewPicker({ dismiss }: ExperimentalSidebarFooterDisclosureProps) {
 }
 
 function ThreadRow({
-  thread, provider, active, shortcut, onNavigate, onRemove, drag,
+  thread, provider, active, shortcut, onNavigate, onRemove, onKeep, drag, link, runs = 0, branches,
 }: {
   thread: PluginSidebarThread;
   provider?: PluginProvidersState["providers"][number];
@@ -666,6 +679,13 @@ function ThreadRow({
   shortcut: boolean;
   onNavigate: () => void;
   onRemove?: () => void;
+  /** Files an automatically placed thread where it is shown. */
+  onKeep?: () => void;
+  link?: LinkKind;
+  /** Older runs of the same automation behind this row. */
+  runs?: number;
+  /** Set when the thread's branches can fold. */
+  branches?: { count: number; open: boolean; needsYou: boolean; toggle: () => void };
   drag?: { start: (threadId: string) => void; place?: (side: DropSide) => void };
 }) {
   const navigate = useBbNavigate();
@@ -699,6 +719,10 @@ function ThreadRow({
         drag.place?.(dropSide(event));
       })}
     >
+      {link && (
+        <Icon name={link === "sub" ? "CornerDownRight" : link === "fork" ? "Fork" : "ArrowTurnForward"}
+          className="size-2.5 shrink-0 text-subtle-foreground" aria-label={LINK_LABEL[link]} />
+      )}
       <ProviderIcon providerKind="agent" provider={provider ?? { id: thread.providerId }}
         className="size-3.5 shrink-0" aria-label={provider?.displayName ?? thread.providerId} />
       <a
@@ -718,11 +742,27 @@ function ThreadRow({
       >
         {thread.displayTitle}
       </a>
+      {runs > 0 && <span className="shrink-0 text-xs text-subtle-foreground" title={`${runs} earlier runs`}>+{runs}</span>}
+      {branches && (
+        <button type="button" aria-expanded={branches.open} onClick={branches.toggle}
+          aria-label={`${branches.open ? "Hide" : "Show"} ${branches.count} branches of ${thread.displayTitle}`}
+          className="flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 text-xs tabular-nums text-subtle-foreground hover:text-foreground">
+          {!branches.open && branches.needsYou && <span className="size-1.5 rounded-full bg-primary" title="A branch needs you" />}
+          {branches.count}
+          <Icon name="ChevronRight" className={cn("size-3", branches.open && "rotate-90")} aria-hidden="true" />
+        </button>
+      )}
       <ThreadStatusGlyph indicator={thread.indicator} archived={thread.isArchived} size="compact" />
       {onRemove && (
         <button type="button" aria-label={`Remove ${thread.displayTitle} from folder`}
-          className="shrink-0 px-1 text-subtle-foreground opacity-0 group-hover:opacity-100 focus:opacity-100 pointer-coarse:opacity-100"
+          className="sr-only shrink-0 px-1 text-subtle-foreground focus:not-sr-only group-hover:not-sr-only pointer-coarse:not-sr-only"
           onClick={onRemove}>×</button>
+      )}
+      {onKeep && (
+        <button type="button" title="Placed here automatically. Click to keep it here."
+          aria-label={`Keep ${thread.displayTitle} in this folder`}
+          className="sr-only shrink-0 px-1 text-subtle-foreground focus:not-sr-only group-hover:not-sr-only pointer-coarse:not-sr-only"
+          onClick={onKeep}>✓</button>
       )}
       <ThreadActionsMenu
         thread={thread}
@@ -761,39 +801,50 @@ function ThreadGroup({
   );
 }
 
+type Row = WorkRow<ShownThread>;
+type Group = WorkGroup<ShownThread>;
+
+const wantsYou = (thread: PluginSidebarThread | undefined) => thread !== undefined && (thread.hasPendingInteraction || thread.isUnread);
+const rowWantsYou = (row: Row): boolean => wantsYou(row.thread.live) || row.branches.some(rowWantsYou);
+const groupWantsYou = (group: Group): boolean => group.rows.some(rowWantsYou) || group.groups.some(groupWantsYou);
+const branchCount = (row: Row): number => row.branches.reduce((sum, branch) => sum + 1 + branchCount(branch), 0);
+const holds = (row: Row, id: string | null): boolean => row.branches.some((branch) => branch.thread.id === id || holds(branch, id));
+
 function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
-  const rpc = useRpc<typeof rpcContract>();
   const sdk = useSdk();
-  const folders = useFolders(rpc);
+  const [days, setDays] = useDays();
+  const showAll = days === null;
+  const { rpc, folders, threads: activeThreads, projects, status, map } = useWork(days);
   const { collapsed, toggle, expand, setFolded } = useCollapsed();
-  useRevealActiveProject(folders, expand);
+  useRevealActiveFolder(folders, (id) => map.placements.get(id)?.folderId, expand);
   const navigate = useBbNavigate();
-  const { threads, projects, status } = experimental_useSidebarThreads();
   const { providers } = experimental_useProviders();
   const providersById = new Map(providers.map((provider) => [provider.id, provider]));
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [namingParent, setNamingParent] = useState<string | null>(null);
+  const [wordsFor, setWordsFor] = useState<string | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [hoverFolderId, setHoverFolderId] = useState<string | null>(null);
 
-  const activeThreads = threads.filter((thread) => !thread.isArchived && !thread.isHidden);
   const byId = new Map(activeThreads.map((thread) => [thread.id, thread]));
   const draggedThread = draggedId === null ? undefined : byId.get(draggedId);
   const byProject = new Map(projects.map((project) => [project.id, project]));
-  const filedIds = new Set(folders.flatMap((folder) => folder.threadIds));
   const pinned = sortedPins(activeThreads);
-  const unfiled = activeThreads.filter((thread) => !thread.isPinned && !filedIds.has(thread.id));
+  const pinOrder = new Map(pinned.map((thread, index) => [thread.id, index]));
   const pinsByFolder = folderPins(folders, activeThreads);
-  const tree = folderTree(folders, collapsed);
-  const needsAttention = new Set<string>();
-  for (const { folder } of [...tree].reverse()) {
-    if (folder.threadIds.some((id) => {
-      const thread = byId.get(id);
-      return thread?.hasPendingInteraction || thread?.isUnread;
-    })) needsAttention.add(folder.id);
-    if (needsAttention.has(folder.id) && folder.parentId !== null) needsAttention.add(folder.parentId);
-  }
+
+  // Folders with nothing in view stay out of the way until All is chosen.
+  const visibleGroups: Group[] = [];
+  const collect = (groups: readonly Group[]) => {
+    for (const group of groups) {
+      const inUse = group.active > 0 || group.folder.id === namingParent || group.folder.id === wordsFor || group.folder.id === editingId;
+      if (!showAll && !inUse) continue;
+      visibleGroups.push(group);
+      if (!collapsed.has(group.folder.id)) collect(group.groups);
+    }
+  };
+  collect(map.groups);
 
   const createFolder = (name: string, parentId?: string) => {
     rpc.call("folder_create", { name, parentId }).catch(report);
@@ -828,12 +879,18 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
       nextThreadId: otherPins[index]?.id ?? null,
     }).catch(report);
   };
-  const row = (thread: PluginSidebarThread, shortcut: boolean, folder?: { id: string; direct: boolean }) => {
+  const row = (
+    thread: PluginSidebarThread,
+    shortcut: boolean,
+    folder?: { id: string; direct: boolean },
+    extra?: { link?: LinkKind; runs: number; keep: boolean; branches?: Parameters<typeof ThreadRow>[0]["branches"] },
+  ) => {
     let place: ((side: DropSide) => void) | undefined;
     if (draggedThread && draggedThread.id !== thread.id && draggedThread.isPinned === thread.isPinned) {
       if (thread.isPinned) {
         place = (side) => placePin(draggedThread.id, thread.id, side);
-      } else if (folder?.direct) {
+      } else if (folder?.direct && showAll) {
+        // Only All keeps the hand-made order; shorter periods sort by activity.
         place = (side) => placeInFolder(draggedThread.id, folder.id, { anchorId: thread.id, side });
       }
     }
@@ -841,25 +898,73 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
       <ThreadRow key={thread.id} thread={thread} provider={providersById.get(thread.providerId)}
         active={activeThreadId === thread.id} shortcut={shortcut} onNavigate={onNavigate}
         drag={{ start: setDraggedId, place }}
+        link={extra?.link} runs={extra?.runs} branches={extra?.branches}
+        onKeep={folder && extra?.keep ? () => placeInFolder(thread.id, folder.id) : undefined}
         onRemove={folder?.direct ? () => {
           rpc.call("thread_assign", { threadId: thread.id, folderId: null }).catch(report);
         } : undefined} />
     );
   };
 
+  const workRow = (item: Row, folderId: string | null): ReactNode => {
+    const thread = item.thread.live;
+    if (!thread) return null;
+    const count = branchCount(item);
+    const key = `branches:${thread.id}`;
+    // The stored set marks a change from the default, which depends on how many there are.
+    const open = holds(item, activeThreadId) || (count <= BRANCHES_SHOWN) !== collapsed.has(key);
+    const filed = item.placedBy === "filed";
+    return (
+      <div key={thread.id}>
+        {row(thread, !thread.isPinned, folderId === null ? undefined : { id: folderId, direct: filed }, {
+          link: item.link?.kind,
+          runs: item.earlierRuns.length,
+          keep: !filed,
+          branches: count > 0
+            ? { count, open, needsYou: item.branches.some(rowWantsYou), toggle: () => toggle(key) }
+            : undefined,
+        })}
+        {open && count > 0 && (
+          <div className="ml-2.5 border-l border-border pl-1">{item.branches.map((branch) => workRow(branch, folderId))}</div>
+        )}
+      </div>
+    );
+  };
+  const orderRows = (folder: Folder, rows: readonly Row[]): Row[] => {
+    const manual = new Map(folder.threadIds.map((id, index) => [id, index]));
+    return [...rows].sort((a, b) =>
+      (pinOrder.get(a.thread.id) ?? Infinity) - (pinOrder.get(b.thread.id) ?? Infinity) || 0
+      || (showAll ? (manual.get(a.thread.id) ?? Infinity) - (manual.get(b.thread.id) ?? Infinity) || 0 : 0));
+  };
+  const openCount = activeThreads.length;
+
   return (
     <div className="min-w-0 space-y-2 px-2 pb-3" aria-label="Nested Folders" onDragEnd={endDrag}>
+      <div className="flex items-center justify-between gap-1 px-1">
+        <DaysPicker days={days} onChange={setDays} />
+        <button type="button" title="Open the Active work page"
+          onClick={() => {
+            navigate.toPluginPanel(ACTIVE_WORK_PATH);
+            onNavigate();
+          }}
+          className="flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground outline-none hover:bg-state-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring">
+          Overview
+          <Icon name="ArrowRight" className="size-3" aria-hidden="true" />
+        </button>
+      </div>
       {status === "error" && <p role="status" className="px-1 text-xs">Could not load threads.</p>}
       {pinned.length > 0 && (
         <ThreadGroup title="Pinned" folded={collapsed.has(PINNED_GROUP)} onToggle={() => toggle(PINNED_GROUP)}>
           {pinned.map((thread) => row(thread, true))}
         </ThreadGroup>
       )}
-      {tree.filter(({ visible }) => visible).map(({ folder, depth }) => {
+      {visibleGroups.map((group) => {
+        const { depth } = group;
+        const folder = folders.find(({ id }) => id === group.folder.id);
+        if (!folder) return null;
         const isCollapsed = collapsed.has(folder.id);
-        const pinIds = pinsByFolder.get(folder.id) ?? [];
-        const direct = new Set(folder.threadIds);
-        const rowIds = [...pinIds, ...folder.threadIds.filter((id) => !byId.get(id)?.isPinned)];
+        // In All, pins filed deeper also show in every folder above them.
+        const pinnedBelow = !showAll ? [] : (pinsByFolder.get(folder.id) ?? []).filter((id) => !folder.threadIds.includes(id));
         return (
           <section key={folder.id} aria-label={folder.name} style={{ paddingInlineStart: depth * 12 }}
             onDragOver={(event) => {
@@ -890,7 +995,9 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
               <FolderHeader
                 folder={folder}
                 collapsed={isCollapsed}
-                needsYou={needsAttention.has(folder.id)}
+                active={group.active}
+                quiet={group.quiet}
+                needsYou={groupWantsYou(group)}
                 editing={editingId === folder.id}
                 onToggle={() => toggle(folder.id)}
                 onOpenMenu={(anchor) => setMenu({ folderId: folder.id, anchor })}
@@ -903,12 +1010,12 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
             </div>
             {!isCollapsed && (
               <div className="pl-3">
-                {rowIds.map((id) => {
+                {pinnedBelow.map((id) => {
                   const thread = byId.get(id);
-                  if (!thread) return null;
-                  return row(thread, !thread.isPinned, { id: folder.id, direct: direct.has(id) });
+                  return thread && row(thread, false);
                 })}
-                {folder.projectIds.map((projectId) => {
+                {orderRows(folder, group.rows).map((item) => workRow(item, folder.id))}
+                {showAll && folder.projectIds.map((projectId) => {
                   const project = byProject.get(projectId);
                   if (!project) return null;
                   return (
@@ -936,6 +1043,21 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
                 })}
               </div>
             )}
+            {wordsFor === folder.id && (
+              <div className="space-y-1 py-1 pl-4 text-xs text-subtle-foreground">
+                <p>Threads with these words appear here. Separate with commas; leave empty to use the folder’s name.</p>
+                <div className="flex h-6 items-center">
+                  <NameInput initial={folder.words.join(", ")} placeholder="kiosk, ticket hall" label={`Auto-sort words for ${folder.name}`}
+                    maxLength={1000} allowEmpty
+                    onSubmit={(text) => {
+                      setWordsFor(null);
+                      const words = text.split(",").map((word) => word.trim()).filter(Boolean);
+                      rpc.call("folder_words", { id: folder.id, words }).catch(report);
+                    }}
+                    onCancel={() => setWordsFor(null)} />
+                </div>
+              </div>
+            )}
             {namingParent === folder.id && (
               <div className="flex h-7 items-center pl-4">
                 <NameInput initial="" placeholder="Subfolder name"
@@ -946,10 +1068,16 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
           </section>
         );
       })}
-      {unfiled.length > 0 && (
-        <ThreadGroup title="Unfiled" folded={collapsed.has(UNFILED_GROUP)} onToggle={() => toggle(UNFILED_GROUP)}>
-          {unfiled.map((thread) => row(thread, true))}
+      {map.unsorted.length > 0 && (
+        <ThreadGroup title="Not sorted" folded={collapsed.has(UNSORTED_GROUP)} onToggle={() => toggle(UNSORTED_GROUP)}>
+          {map.unsorted.map((item) => workRow(item, null))}
         </ThreadGroup>
+      )}
+      {!showAll && status === "ready" && openCount > map.active && (
+        <button type="button" onClick={() => setDays(null)}
+          className="w-full cursor-pointer rounded-md px-1 py-1 text-left text-xs text-subtle-foreground hover:bg-state-hover hover:text-foreground">
+          {openCount - map.active} quiet threads hidden. Show all
+        </button>
       )}
       <NewFolderRow onCreate={createFolder} />
       {menu !== null && (
@@ -959,6 +1087,7 @@ function SidebarFolders({ activeThreadId, onNavigate }: PluginThreadListProps) {
           onClose={closeMenu}
           onRename={() => setEditingId(menu.folderId)}
           onNewFolder={() => { expand(menu.folderId); setNamingParent(menu.folderId); }}
+          onWords={() => { expand(menu.folderId); setWordsFor(menu.folderId); }}
           onNewThread={() => navigate.toPluginPanel(FOLDER_COMPOSER_PATH, { subPath: menu.folderId })}
           threadChoices={activeThreads}
           projectChoices={projects}
@@ -1042,6 +1171,13 @@ export default definePluginApp((app) => {
     component: FolderComposerPage,
     experimental_hideFromNavigation: true,
   });
+  app.slots.navPanel({
+    id: ACTIVE_WORK_PATH,
+    path: ACTIVE_WORK_PATH,
+    title: "Active work",
+    icon: "Layers",
+    component: ActiveWorkPage,
+  });
   app.slots.experimental_appOverlay({ id: "folder-picker", component: FolderPickerOverlay });
   app.slots.experimental_threadAction({
     id: "move-to-folder",
@@ -1049,18 +1185,25 @@ export default definePluginApp((app) => {
     icon: "Folder",
     group: experimental_THREAD_ACTION_GROUPS.organize,
     order: 200,
-    useData: useFolderActionData,
+    useData: useThreadFilingData,
     item: ({ thread, data }) => {
       if (thread.isHidden) return null;
       const current = data.threadFolders.get(thread.id) ?? "unfiled";
+      const suggested = data.suggest?.(thread);
+      const suggestedPath = suggested && data.paths.get(suggested);
       return {
         label: "Move to folder",
         icon: "Folder",
         detail: data.paths.get(current) ?? "Unfiled",
         choices: {
           items: [
+            ...(suggested && suggestedPath
+              ? [{ id: suggested, label: `Suggested · ${suggestedPath}`, icon: "Star", selected: suggested === current }]
+              : []),
             { id: NEW_FOLDER_CHOICE, label: "New folder…", icon: "FolderPlus" },
-            ...data.choices.map((choice) => ({ ...choice, selected: choice.id === current })),
+            ...data.choices
+              .filter(({ id }) => id !== suggested)
+              .map((choice) => ({ ...choice, selected: choice.id === current })),
             { id: "unfiled", label: "Unfiled", selected: current === "unfiled" },
           ],
         },
@@ -1088,7 +1231,7 @@ export default definePluginApp((app) => {
   app.slots.experimental_threadList({
     id: "folders",
     title: "Nested Folders",
-    description: "File threads in a custom folder tree.",
+    description: "What is being worked on now, sorted into your folders.",
     component: SidebarFolders,
   });
   app.slots.experimental_threadList({

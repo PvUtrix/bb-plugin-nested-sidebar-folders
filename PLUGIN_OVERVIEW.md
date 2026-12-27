@@ -1,3 +1,9 @@
+## See what is being worked on
+
+The list opens on recent work and hides quiet folders. **Overview** opens the Active
+work page: a card for each folder in use, and **Lines of thought**, which shows how
+threads grew out of each other, with what each one asked and its latest reply.
+
 ## Keep work organized by topic
 
 Create folders and subfolders for clients, operations, and personal work. A
@@ -10,9 +16,10 @@ project or personal workspace before sending.
 
 Use **Move to folder** from a thread’s menu in any sidebar view to pick an
 existing folder or create one under any parent. Drag threads to reorder them or
-move them between folders. Threads without a folder appear in **Unfiled**.
-Pinned threads appear in their folder, in each ancestor folder, and in
-**Pinned** at the top. Drag a pinned row to change its order in all those places.
+move them between folders. Unfiled threads are placed for you by where they came
+from and by each folder’s words; the rest appear in **Not sorted**.
+Pinned threads appear in their folder and in **Pinned** at the top; **All** also
+shows them in each ancestor folder. Drag a pinned row to change its order in all those places.
 
 ## Switch views from the sidebar
 

@@ -35,3 +35,13 @@ folder's parent, or `bb nested-sidebar-folders assign-thread <thread-id> <folder
 to file or remove a link to an existing thread. Thread links leave the
 conversation and workspace in its original project. Deleting a folder
 promotes its immediate subfolders.
+
+## What is being worked on
+
+`bb nested-sidebar-folders overview [--days <n>|--all] [--json]` prints the folders and
+threads active in the last 3 days, with each thread under the one it came from.
+`~` marks a thread placed automatically; nothing is saved for those.
+
+`bb nested-sidebar-folders words <folder-id> kiosk, ticket hall` sets the words that
+bring unfiled threads into a folder. Without words the folder's name is used;
+`none` clears them. Prefer words over filing threads one by one.
