@@ -27,7 +27,7 @@
     "name": "Nested Sidebar Folders",
     "description": "Start, move, and reorder threads in nested folders. Keep pins visible and switch between folder, project, section, and recent views.",
     "branding": {
-      "icon": "Folder"
+      "icon": "./assets/icon.svg"
     },
     "server": "./server.ts",
     "app": "./app.tsx"
